@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+output/
+runtime/
+runs/
+runs_*/
+lab_runs/
+/tests/tmp*/
+*.log
+.env
+.env.*
+*.ini
+!/configs/*.example.ini
+
+# Original delivery materials kept in this workspace.
+/v2/
+/build_tgw_alignment_pdf.py
+/tgw_migration_flow_alignment.pdf
+/tidb_migration_checker_demo.pdf
