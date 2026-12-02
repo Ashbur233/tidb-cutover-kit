@@ -32,6 +32,8 @@ import urllib.request
 import uuid
 from collections import Counter, defaultdict, namedtuple
 
+from . import __version__
+
 
 class ConfigError(Exception):
     pass
@@ -1622,6 +1624,7 @@ def monitor(config):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python3 -m tidb_cutover", description="TiDB Cutover Kit")
+    parser.add_argument("--version", action="version", version="TiDB Cutover Kit " + __version__)
     parser.add_argument("command", choices=("init", "check-once", "monitor", "precheck", "precheck-report",
                         "cutover-check", "cutover", "cutover-status", "cutover-report", "cutover-resume", "cutover-rollback"))
     parser.add_argument("--config")

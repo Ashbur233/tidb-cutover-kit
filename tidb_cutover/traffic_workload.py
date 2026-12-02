@@ -3,7 +3,7 @@
 """持续的 TiDB 读写流量探针。
 
 只依赖 Python 标准库和 mysql 命令行客户端。默认启动 20 个并发工作线程，
-每个线程循环执行一次幂等写入和一次查询，失败后按指数退避重试。
+每个线程复用一条独立连接，循环执行幂等写入和查询，失败后按指数退避重试。
 """
 from __future__ import print_function
 
@@ -12,6 +12,7 @@ import configparser
 import datetime
 import json
 import os
+import queue
 import random
 import re
 import signal
@@ -24,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]+$")
+ACTIVE_STATES = ("first", "second", "paused")
 DEFAULT_WORKERS = 20
 DEFAULT_INTERVAL = 0.5
 DEFAULT_MAX_RETRIES = 5
@@ -33,14 +35,28 @@ DEFAULT_BACKOFF_INITIAL = 0.2
 DEFAULT_BACKOFF_MAX = 5.0
 DEFAULT_PAYLOAD_SIZE = 64
 DEFAULT_REPORT_INTERVAL = 10.0
+COUNTERS = ("writes", "reads", "retries", "failed_cycles")
+STATUS_COLORS = {"ok": "32", "warning": "1;33", "progress": "1;36", "error": "1;31"}
 
 
 class TrafficError(Exception):
     """流量探针错误。"""
 
 
+class TrafficPaused(TrafficError):
+    """模拟摘流期间的可重试状态。"""
+
+
 class StopRequested(Exception):
     """工作线程收到停止信号。"""
+
+
+def probe_console(message, level=None, stream=None):
+    stream = sys.stdout if stream is None else stream
+    color = STATUS_COLORS.get(level)
+    if color and stream.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+        message = "\x1b[%sm%s\x1b[0m" % (color, message)
+    print(message, file=stream, flush=True)
 
 
 def parse_duration(value, name):
@@ -247,27 +263,102 @@ def safe_error_text(error, settings):
     return text[:400]
 
 
-def run_sql(settings, endpoint, sql):
-    """通过 stdin 发送 SQL，避免 SQL 和密码进入 mysql 进程参数。"""
-    environment = os.environ.copy()
-    environment["MYSQL_PWD"] = endpoint["password"]
-    try:
-        process = subprocess.Popen(
-            mysql_args(settings, endpoint), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=environment
-        )
-    except OSError as exc:
-        raise TrafficError("启动 mysql 失败：%s" % safe_error_text(exc, settings))
-    try:
-        output, error = process.communicate(sql.encode("utf-8"), timeout=settings["operation_timeout"])
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.communicate()
-        raise TrafficError("mysql 操作超时")
-    if process.returncode != 0:
-        detail = error.decode("utf-8", "replace") if error else "unknown error"
-        raise TrafficError("mysql 返回错误：%s" % safe_error_text(detail, settings))
-    return output.decode("utf-8", "replace")
+class MysqlSession(object):
+    """由单个 worker 持有，复用 mysql 客户端进程和数据库会话。"""
+
+    def __init__(self, settings, controller, stop_event):
+        self.settings = settings
+        self.controller = controller
+        self.stop_event = stop_event
+        self.active = None
+        self.process = None
+        self.reader = None
+        self.lines = None
+        self.marker = "traffic_done_" + uuid.uuid4().hex
+
+    @staticmethod
+    def read_output(stream, lines):
+        try:
+            with stream:
+                for raw in iter(stream.readline, b""):
+                    lines.put(raw.decode("utf-8", "replace").rstrip("\r\n"))
+        finally:
+            lines.put(None)
+
+    def connect(self, active, endpoint):
+        environment = os.environ.copy()
+        environment["MYSQL_PWD"] = endpoint["password"]
+        args = mysql_args(self.settings, endpoint) + ["--unbuffered", "--skip-reconnect", "--skip-force"]
+        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, env=environment)
+        self.lines = queue.Queue()
+        self.reader = threading.Thread(target=self.read_output, args=(self.process.stdout, self.lines))
+        self.reader.start()
+        self.active = active
+
+    def close(self):
+        if self.process is None:
+            return
+        # 先停止客户端，以便超时、断线或切换时立即释放旧连接。
+        self.process.kill()
+        self.process.wait()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        if self.reader is not None and self.reader.ident is not None:
+            self.reader.join()
+        else:
+            self.process.stdout.close()
+        self.process = None
+        self.active = None
+        self.reader = None
+        self.lines = None
+
+    def read_result(self):
+        deadline = time.monotonic() + self.settings["operation_timeout"]
+        output = []
+        while not self.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TrafficError("mysql 操作超时")
+            try:
+                line = self.lines.get(timeout=min(remaining, 0.2))
+            except queue.Empty:
+                continue
+            if line == self.marker:
+                return "\n".join(output)
+            if line is None:
+                if output:
+                    raise TrafficError("mysql 连接断开：%s" % safe_error_text("\n".join(output), self.settings))
+                raise TrafficError("mysql 连接断开")
+            if line.startswith("ERROR "):
+                raise TrafficError("mysql 返回错误：%s" % safe_error_text(line, self.settings))
+            output.append(line)
+        raise StopRequested()
+
+    def execute(self, sql):
+        active, endpoint = self.controller.endpoint()
+        try:
+            if self.active != active:
+                self.close()
+                self.connect(active, endpoint)
+                sql = "SET SESSION autocommit = 1;\n" + sql
+            # Batch 模式下写成功没有输出，由下一条查询确认该操作已完成。
+            statement = "%s;\nSELECT '%s';\n" % (sql, self.marker)
+            try:
+                self.process.stdin.write(statement.encode("utf-8"))
+                self.process.stdin.flush()
+            except BrokenPipeError:
+                # 客户端可能已退出，继续读取它退出前输出的错误。
+                pass
+            return self.read_result()
+        except (StopRequested, TrafficError):
+            self.close()
+            raise
+        except OSError as exc:
+            self.close()
+            raise TrafficError("mysql 客户端操作失败：%s" % safe_error_text(exc, self.settings))
 
 
 def atomic_write_json(path, data):
@@ -293,14 +384,14 @@ def read_endpoint_state(path):
         return None
     except (OSError, ValueError) as exc:
         raise TrafficError("读取连接状态失败：%s" % exc)
-    if state.get("active") not in ("first", "second"):
-        raise TrafficError("连接状态文件中的 active 必须是 first 或 second")
+    if not isinstance(state, dict) or state.get("active") not in ACTIVE_STATES:
+        raise TrafficError("连接状态文件中的 active 必须是 first、second 或 paused")
     return state
 
 
 def write_endpoint_state(path, active, reason=""):
-    if active not in ("first", "second"):
-        raise TrafficError("active 只能是 first 或 second")
+    if active not in ACTIVE_STATES:
+        raise TrafficError("active 只能是 first、second 或 paused")
     atomic_write_json(path, {
         "active": active,
         "updated_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
@@ -324,7 +415,10 @@ class EndpointController(object):
         return state["active"]
 
     def endpoint(self):
+        # 暂停发送 SQL 和建立新连接，保留已打开的会话供迁移脚本清理。
         active = self.current()
+        if active == "paused":
+            raise TrafficPaused("探针已摘流，等待放流")
         return active, self.settings["endpoints"][active]
 
 
@@ -332,7 +426,7 @@ def table_name(settings):
     return "%s.%s" % (quote_identifier(settings["database"]), quote_identifier(settings["table"]))
 
 
-def init_table(settings, controller):
+def init_table(settings, session):
     name = table_name(settings)
     sql = (
         "CREATE TABLE IF NOT EXISTS %s ("
@@ -345,8 +439,7 @@ def init_table(settings, controller):
         "PRIMARY KEY (request_id)"
         ") ENGINE=InnoDB" % name
     )
-    active, endpoint = controller.endpoint()
-    run_sql(settings, endpoint, sql)
+    session.execute(sql)
 
 
 def build_write_sql(settings, request_id, worker_id, sequence_no, payload):
@@ -396,27 +489,26 @@ class Statistics(object):
 
 
 def retry_call(settings, stop_event, stats, operation, label):
-    attempts = settings["max_retries"] + 1
-    last_error = None
-    for attempt in range(attempts):
-        if stop_event.is_set():
-            raise StopRequested()
+    failures = 0
+    while not stop_event.is_set():
         try:
             return operation()
+        except TrafficPaused:
+            stats.retry()
+            stop_event.wait(0.5)
+        except StopRequested:
+            raise
         except Exception as exc:
-            last_error = exc
-            if attempt + 1 >= attempts:
-                break
+            if failures >= settings["max_retries"]:
+                raise TrafficError("%s 重试 %d 次后仍失败：%s" % (
+                    label, settings["max_retries"], safe_error_text(exc, settings)))
             stats.retry()
             delay = min(settings["backoff_max"],
-                        settings["backoff_initial"] * (2 ** attempt))
+                        settings["backoff_initial"] * (2 ** failures))
+            failures += 1
             if delay > 0:
-                delay = delay * (0.75 + random.random() * 0.5)
-                if stop_event.wait(delay):
-                    raise StopRequested()
-    raise TrafficError("%s 重试 %d 次后仍失败：%s" % (
-        label, settings["max_retries"], safe_error_text(last_error, settings)
-    ))
+                stop_event.wait(delay * (0.75 + random.random() * 0.5))
+    raise StopRequested()
 
 
 def payload_for(settings, run_id, worker_id, sequence_no):
@@ -428,89 +520,124 @@ def payload_for(settings, run_id, worker_id, sequence_no):
 
 def worker_loop(settings, controller, stop_event, stats, run_id, worker_id):
     sequence_no = 0
-    while not stop_event.is_set():
-        sequence_no += 1
-        request_id = "%s-w%02d-%012d" % (run_id, worker_id, sequence_no)
-        payload = payload_for(settings, run_id, worker_id, sequence_no)
-        try:
-            retry_call(
-                settings, stop_event, stats,
-                lambda: run_sql(settings, controller.endpoint()[1],
-                                build_write_sql(settings, request_id, worker_id,
-                                                sequence_no, payload)),
-                "写入"
-            )
-            stats.increment("writes")
+    session = MysqlSession(settings, controller, stop_event)
+    try:
+        while not stop_event.is_set():
+            sequence_no += 1
+            request_id = "%s-w%02d-%012d" % (run_id, worker_id, sequence_no)
+            payload = payload_for(settings, run_id, worker_id, sequence_no)
+            write_sql = build_write_sql(settings, request_id, worker_id, sequence_no, payload)
+            read_sql = build_read_sql(settings, request_id)
+            try:
+                retry_call(settings, stop_event, stats, lambda: session.execute(write_sql), "写入")
+                stats.increment("writes")
 
-            def read_and_verify():
-                output = run_sql(settings, controller.endpoint()[1],
-                                 build_read_sql(settings, request_id))
-                if request_id not in output.split():
-                    raise TrafficError("查询结果中没有刚写入的 request_id")
-                return output
+                def read_and_verify():
+                    if request_id not in session.execute(read_sql).split():
+                        raise TrafficError("查询结果中没有刚写入的 request_id")
 
-            retry_call(settings, stop_event, stats, read_and_verify, "查询")
-            stats.increment("reads")
-        except StopRequested:
-            break
-        except Exception as exc:
-            stats.failure("worker=%d %s" % (worker_id, safe_error_text(exc, settings)))
-            print("[错误] worker=%d 本轮失败：%s" % (worker_id, safe_error_text(exc, settings)),
-                  file=sys.stderr, flush=True)
-        if stop_event.wait(settings["interval"]):
-            break
+                retry_call(settings, stop_event, stats, read_and_verify, "查询")
+                stats.increment("reads")
+            except StopRequested:
+                break
+            except Exception as exc:
+                message = "worker=%d %s" % (worker_id, safe_error_text(exc, settings))
+                stats.failure(message)
+                probe_console("[错误] 本轮失败：%s" % message, "error", sys.stderr)
+            if stop_event.wait(settings["interval"]):
+                break
+    finally:
+        session.close()
 
 
-def format_status(stats, started_at):
-    snapshot = stats.snapshot()
-    elapsed = max(time.time() - started_at, 0.001)
-    total = snapshot["writes"] + snapshot["reads"]
-    rate = total / elapsed
-    return ("写入=%d 查询=%d 重试=%d 失败轮次=%d 速率=%.2f ops/s" %
-            (snapshot["writes"], snapshot["reads"], snapshot["retries"],
-             snapshot["failed_cycles"], rate))
+def format_counts(counts):
+    return "写入=%d 查询=%d 重试=%d 失败轮次=%d" % tuple(counts[key] for key in COUNTERS)
+
+
+def format_status(snapshot, previous, elapsed):
+    delta = {key: snapshot[key] - previous[key] for key in COUNTERS}
+    rate = (delta["writes"] + delta["reads"]) / max(elapsed, 0.001)
+    return "本周期(%.1fs) %s 速率=%.2f ops/s | 累计 %s" % (
+        elapsed, format_counts(delta), rate, format_counts(snapshot))
+
+
+def status_level(active, snapshot, previous):
+    if snapshot["failed_cycles"] > previous["failed_cycles"]:
+        return "error"
+    if active == "paused" or snapshot["retries"] > previous["retries"]:
+        return "warning"
+    if snapshot["writes"] > previous["writes"] and snapshot["reads"] > previous["reads"]:
+        return "ok"
+    return None
+
+
+def describe_endpoint_change(previous, active):
+    if active == "paused":
+        return "[模拟 TGW 摘流] %s -> paused，暂停发送新 SQL，业务请求持续重试" % previous
+    if previous == "paused":
+        side = "源端" if active == "first" else "目标端"
+        return "[模拟 TGW 放流] paused -> %s，开始连接%s，等待读写成功" % (active, side)
+    return "[端点切换] %s -> %s" % (previous, active)
 
 
 def run(settings):
     controller = EndpointController(settings)
+    stop_event = threading.Event()
     if settings["init"]:
         active = controller.current()
+        if active == "paused":
+            raise TrafficError("探针处于暂停状态，请先 switch 到 first 或 second 再建表")
         print("初始化测试表 %s，当前端点=%s" % (table_name(settings), active), flush=True)
-        init_table(settings, controller)
+        session = MysqlSession(settings, controller, stop_event)
+        try:
+            init_table(settings, session)
+        finally:
+            session.close()
         print("测试表已准备好", flush=True)
 
     run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
-    stop_event = threading.Event()
     stats = Statistics()
-    started_at = time.time()
+    active = controller.current()
+    started_at = time.monotonic()
+    last_report_at = started_at
+    previous = stats.snapshot()
+    deadline = started_at + settings["duration"] if settings["duration"] else float("inf")
 
     def request_stop(signum, _frame):
-        print("\n收到停止信号，等待当前操作结束...", flush=True)
+        print("\n收到停止信号，正在关闭业务连接...", flush=True)
         stop_event.set()
 
     previous_int = signal.signal(signal.SIGINT, request_stop)
     previous_term = signal.signal(signal.SIGTERM, request_stop) if hasattr(signal, "SIGTERM") else None
     executor = ThreadPoolExecutor(max_workers=settings["workers"])
-    futures = [executor.submit(worker_loop, settings, controller, stop_event, stats, run_id, worker_id)
-               for worker_id in range(1, settings["workers"] + 1)]
-    print("开始流量压测：active=%s workers=%d interval=%.3fs state_file=%s" %
-          (controller.current(), settings["workers"], settings["interval"], settings["state_file"]), flush=True)
     try:
-        next_report = time.time()
+        futures = [executor.submit(worker_loop, settings, controller, stop_event, stats, run_id, worker_id)
+                   for worker_id in range(1, settings["workers"] + 1)]
+        print("开始长连接压测：active=%s workers=%d interval=%.3fs state_file=%s" %
+              (active, settings["workers"], settings["interval"], controller.path), flush=True)
+        print("状态说明：first=源端，paused=摘流中，second=目标端；"
+              "绿色=读写成功，黄色=摘流或重试，青色=放流或切换，红色=请求失败", flush=True)
         while not stop_event.is_set():
-            now = time.time()
-            if settings["duration"] and now - started_at >= settings["duration"]:
-                stop_event.set()
+            next_report = last_report_at + settings["report_interval"]
+            wake_at = min(next_report, deadline)
+            if stop_event.wait(max(0.0, min(0.2, wake_at - time.monotonic()))):
                 break
-            wait_for = max(0.1, min(settings["report_interval"], next_report - now))
-            if stop_event.wait(wait_for):
+            now = time.monotonic()
+            if now >= deadline:
                 break
-            now = time.time()
-            if now >= next_report:
-                print("[%s] active=%s %s" %
-                      (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                       controller.current(), format_status(stats, started_at)), flush=True)
-                next_report = now + settings["report_interval"]
+            current = controller.current()
+            if current != active:
+                snapshot = stats.snapshot()
+                probe_console("[%s] %s | 累计 %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                              describe_endpoint_change(active, current), format_counts(snapshot)),
+                              "warning" if current == "paused" else "progress")
+                active, previous, last_report_at = current, snapshot, now
+            elif now >= next_report:
+                snapshot = stats.snapshot()
+                probe_console("[%s] active=%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                              active, format_status(snapshot, previous, now - last_report_at)),
+                              status_level(active, snapshot, previous))
+                previous, last_report_at = snapshot, now
     except KeyboardInterrupt:
         stop_event.set()
     finally:
@@ -522,14 +649,13 @@ def run(settings):
     for future in futures:
         exception = future.exception()
         if exception:
-            print("[错误] worker 退出异常：%s" % safe_error_text(exception, settings),
-                  file=sys.stderr)
-    print("流量探针已停止：active=%s %s" %
-          (controller.current(), format_status(stats, started_at)), flush=True)
+            probe_console("[错误] worker 退出异常：%s" % safe_error_text(exception, settings), "error", sys.stderr)
+    print("流量探针已停止：active=%s | 累计 %s" %
+          (controller.current(), format_counts(stats.snapshot())), flush=True)
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="持续生成 TiDB 并发读写流量，失败自动重试")
+    parser = argparse.ArgumentParser(description="使用长连接持续生成 TiDB 并发读写流量，失败自动重试")
     parser.add_argument("--config", help="可复用现有 config.ini，支持 [source]/[target] 和 [traffic]")
     parser.add_argument("--side", choices=("source", "target"), help="使用配置中的 source 或 target，默认 target")
     parser.add_argument("--initial", choices=("first", "second"), help="状态文件不存在时的初始端点")
@@ -549,7 +675,7 @@ def build_parser():
     parser.add_argument("--database")
     parser.add_argument("--table")
     parser.add_argument("--mysql-binary")
-    parser.add_argument("--workers", help="并发 worker 数，默认 20")
+    parser.add_argument("--workers", help="并发长连接数，默认 20")
     parser.add_argument("--interval", help="每轮操作后的等待时间，支持 s/m/h")
     parser.add_argument("--max-retries", help="单次操作的最大重试次数，默认 5")
     parser.add_argument("--operation-timeout", help="单次 mysql 操作超时时间，单位秒")
@@ -601,7 +727,8 @@ def control_main(argv):
     parser.add_argument("--config", help="读取 [traffic] state_file")
     parser.add_argument("--state-file", help="当前活动端点状态文件")
     if command == "switch":
-        parser.add_argument("--active", choices=("first", "second"), required=True)
+        parser.add_argument("--active", choices=ACTIVE_STATES, required=True,
+                            help="first/second 切换端点，paused 停发 SQL 并保留已有连接")
         parser.add_argument("--reason", default="manual switch")
     args = parser.parse_args(argv[1:])
     path = control_state_path(args)
@@ -639,7 +766,7 @@ def main(argv=None):
         run(settings)
         return 0
     except TrafficError as exc:
-        print("错误：%s" % exc, file=sys.stderr)
+        probe_console("错误：%s" % exc, "error", sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130

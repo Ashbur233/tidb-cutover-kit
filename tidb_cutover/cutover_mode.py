@@ -6,14 +6,17 @@ from __future__ import print_function
 import configparser
 import concurrent.futures
 import copy
+import csv
 import datetime
 import glob
 import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,7 +25,8 @@ from collections import Counter
 
 from .small_mode import (ConfigError, CommandError, SingleInstanceLock, _query_rows,
                         _run_mysql, parse_duration, _tso_lag_seconds,
-                        _matches_table_pattern, _http_error_code, get_current_tso, console)
+                        _matches_table_pattern, _http_error_code, get_current_tso, console as emit_console)
+from .traffic_workload import TrafficError, read_endpoint_state, resolve_state_path, write_endpoint_state
 
 
 class CutoverError(Exception):
@@ -30,30 +34,51 @@ class CutoverError(Exception):
 
 
 PREFLIGHT_STEP = '切换前置检查'
+SOURCE_DRAIN_STEP = '源端摘流'
 TARGET_FENCE_STEP = '目标业务写入隔离'
 SOURCE_FENCE_STEP = '源端回收写权限并复核会话'
 FORWARD_READY_STEP = '全部正向链路追平'
 FORWARD_STOP_STEP = '暂停全部正向链路'
 REVERSE_READY_STEP = '创建并验证全部反向链路'
+REVERSE_CREATE_STEP = '按启动位点创建反向链路'
 TARGET_RELEASE_STEP = '目标端放流'
+WORKFLOW_VERSION = 2
 COMPLETED_STATUS = 'MOCK_TGW_COMPLETED_BUSINESS_UNCONFIRMED'
 REPORT_NAME = 'cutover_report.txt'
 KILL_SECONDS_PER_CONNECTION = 0.05
 KILL_ESTIMATE_RESTART_LIMIT = 20.0
+CUTOVER_WINDOW_TARGET = 50.0
+SESSION_PREVIEW_LIMIT = 5
+OBSERVATION_REPORT_INTERVAL = 15.0
+TSO_DISPLAY_ZONE = datetime.timezone(datetime.timedelta(hours=8))
+TSO_DISPLAY_TIMEOUT = 2.0
+TSO_LABELS = {'initial_source_ts': '启动时源端时间', 'initial_target_ts': '启动时目标端时间',
+              'source_stop_ts': '源端停写时间', 'reverse_start_ts': '反向 CDC 起点时间',
+              'reverse_ready_ts': '反向 CDC 要求追平时间', 'target_stop_ts': '目标端停写时间'}
+
+STATUS_LABELS = {
+    'CHECKED': '只读检查通过',
+    'CHECK_FAILED': '只读检查未通过',
+    'MANUAL_RECOVERY_REQUIRED': '流程中止，等待恢复判断',
+    COMPLETED_STATUS: '切换编排完成，业务待核实',
+    'R1_MOCK_TGW_BUSINESS_UNCONFIRMED': 'R1 数据库和 CDC 步骤完成，业务待核实',
+    'R2_MOCK_TGW_BUSINESS_UNCONFIRMED': 'R2 数据库和 CDC 步骤完成，业务待核实',
+}
 
 STEP_PURPOSES = {
     PREFLIGHT_STEP: '核对两端集群、保护账号、权限、活跃事务和同步任务，保存操作前快照。',
-    '源端摘流': '停止新业务流量进入源端，当前 TGW 动作为模拟。',
+    SOURCE_DRAIN_STEP: '模拟 TGW 摘流。启用联动时，暂停业务探针发往源端的新请求。',
     TARGET_FENCE_STEP: '反向链路就绪后回收目标业务写权限并清理连接，避免目标端在放流前继续写入。',
-    '源端立即清理会话': '终止现有源端业务连接，阻断仍在执行的业务请求。',
-    SOURCE_FENCE_STEP: '回收源端写权限并复核连接和事务，确认可以采集停写位点。',
+    '源端立即清理会话': '终止源端各 TiDB 节点的现有连接，包括空闲连接。',
+    SOURCE_FENCE_STEP: '回收原源端非保护账号写权限，复核授权和事务。',
     '记录源端停写位点': '采集源端 TSO，作为正向链路必须覆盖的停写边界。',
     FORWARD_READY_STEP: '确认每条正向任务的 checkpoint 和 resolved 都覆盖源端停写位点。',
     FORWARD_STOP_STEP: '暂停已追平的正向任务，避免正反向链路同时运行。',
     '生成并核对目标端自增 ID 刷新清单': '核对目标端自增位点，发现落后时停在放流前，交由人工处理。',
-    REVERSE_READY_STEP: '确认反向任务可用、进度覆盖目标端要求的位点，并在原源端找到对应 Syncpoint。',
-    TARGET_RELEASE_STEP: '再次核实停写和反向链路，然后恢复目标写权限并模拟 TGW 放流。',
-    '放流后检查': '观察目标端连接、事务、反向延迟和 Syncpoint。',
+    REVERSE_READY_STEP: '确认反向任务可用，且进度覆盖目标端要求的位点。',
+    REVERSE_CREATE_STEP: '用开跑时记录的原目标端 TSO 创建反向任务，确认任务身份和运行状态。',
+    TARGET_RELEASE_STEP: '再次核实两端权限和 CDC 状态，模拟目标端放流。',
+    '放流后检查': '核对反向 CDC 进度，观察目标端连接、事务和同步延迟。',
     'R1 核实集群拓扑': '核对当前连接仍指向原批次的两端集群。',
     'R1 保持目标隔离': '保证目标保持停写，再恢复正向链路。',
     'R1 暂停已创建反向任务': '核对本批次反向任务归属并暂停，避免与正向链路同时运行。',
@@ -104,6 +129,50 @@ def now():
     return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')
 
 
+def positive_tso(value):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_tso_time(value, parsed=None):
+    tso = positive_tso(value)
+    if not tso:
+        return '未取得'
+    if parsed and tso in parsed:
+        return parsed[tso] + ' UTC+08:00'
+    seconds, milliseconds = divmod(tso >> 18, 1000)
+    try:
+        timestamp = datetime.datetime.fromtimestamp(seconds, TSO_DISPLAY_ZONE)
+    except (OverflowError, OSError, ValueError):
+        return '无法解析（TSO=%d）' % tso
+    return '%s.%03d UTC+08:00' % (timestamp.strftime('%Y-%m-%d %H:%M:%S'), milliseconds)
+
+
+def format_cdc_times(checkpoint, resolved, boundary=None, parsed=None):
+    lines = ['CDC 已同步时间  ' + format_tso_time(checkpoint, parsed),
+             'CDC 推进时间    ' + format_tso_time(resolved, parsed)]
+    if boundary is not None:
+        lines.append('要求覆盖时间    ' + format_tso_time(boundary, parsed))
+    return lines
+
+
+def console(message, level=None, stream=None):
+    emit_console('\n'.join('  ' + line if line else '' for line in message.split('\n')), level, stream)
+
+
+def section(title, level=None, stream=None):
+    columns = shutil.get_terminal_size((76, 24)).columns
+    width = min(88, columns)
+    title_width = sum(2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1 for char in title)
+    padding = width - title_width - 2
+    if padding >= 4:
+        left = padding // 2
+        title = ' ' * ((columns - width) // 2) + '─' * left + ' ' + title + ' ' + '─' * (padding - left)
+    emit_console('\n' + title, level, stream)
+
+
 def literal(value):
     return "'" + str(value).replace('\\', '\\\\').replace("'", "''") + "'"
 
@@ -129,6 +198,10 @@ def grant_signature(grants):
         else:
             result.add((stmt,))
     return result
+
+
+def default_role_sql(who, roles):
+    return 'SET DEFAULT ROLE %s TO %s' % (', '.join(roles) or 'NONE', who)
 
 
 def permission_plan(who, grants, role_grants, stack=None):
@@ -247,6 +320,64 @@ def command_line(command, config_path, run_dir, extra=()):
     return ' '.join(shlex.quote(str(part)) for part in parts)
 
 
+def count_sleep_sessions(sessions):
+    return sum(1 for session in sessions if str(session.get('command', '')).lower() == 'sleep')
+
+
+def estimate_session_kill(groups):
+    counts = {instance: len(sessions) for instance, sessions in groups.items()}
+    total = sum(counts.values())
+    workers = sum(1 for count in counts.values() if count)
+    serial = round(total * KILL_SECONDS_PER_CONNECTION, 6)
+    parallel = round(max(counts.values(), default=0) * KILL_SECONDS_PER_CONNECTION, 6)
+    speedup = serial / parallel if parallel else 0.0
+    return {'counts': counts, 'total': total, 'workers': workers, 'serial_seconds': serial,
+            'estimated_seconds': parallel, 'speedup': speedup,
+            'efficiency': speedup / workers if workers else 0.0,
+            'rate': total / parallel if parallel else 0.0}
+
+
+def kill_estimate_summary(side, plan):
+    return '%s %d 条  |  %d 个节点并发  |  串行 %.2f 秒 → 并发 %.2f 秒  |  %.2f 倍，效率 %.0f%%，约 %.1f 条/秒' % (
+        side, plan['total'], plan['workers'], plan['serial_seconds'], plan['estimated_seconds'],
+        plan['speedup'], plan['efficiency'] * 100, plan['rate'])
+
+
+def cutover_window_summary(event):
+    return '摘流至放流 %.2f 秒  |  目标 ≤ %.0f 秒  |  %s' % (
+        event['duration_seconds'], event['target_seconds'], '超时' if event['over_target'] else '达标')
+
+
+def session_cleanup_summary(side, counts):
+    if 'transaction_count' in counts:
+        return '%s第%d轮，待清理连接=%d（活跃=%d，Sleep=%d），待清理事务=%d' % (
+            side, counts['round'], counts['pending_count'],
+            counts['pending_count'] - counts['pending_sleep_count'], counts['pending_sleep_count'],
+            counts['transaction_count'])
+    # Older batch reports recorded protection and transaction counts by account.
+    return ('%s第%d轮，待处理业务连接=%d（活跃=%d，Sleep=%d），'
+            '受保护连接=%d（Sleep=%d），待处理业务事务=%d' % (
+                side, counts['round'], counts['pending_count'],
+                counts['pending_count'] - counts['pending_sleep_count'], counts['pending_sleep_count'],
+                counts['protected_count'], counts['protected_sleep_count'], counts['business_transaction_count']))
+
+
+def session_kill_instance_summary(side, event):
+    summary = '%s第%d轮，节点=%s，待清理=%d，终止=%d，执行前退出=%d，用时 %.2f 秒' % (
+        side, event['round'], event['instance'], event['pending_count'], event['killed'],
+        event['disappeared'], event['duration_seconds'])
+    if event['killed'] and event['duration_seconds']:
+        summary += '，约 %.1f 条/秒' % (event['killed'] / event['duration_seconds'])
+    if event.get('reason'):
+        summary += '，失败原因：' + event['reason']
+    return summary
+
+
+def permission_restrict_summary(side, counts):
+    return '%s已复核账号 %d 个  |  净移除授权项 %d 个  |  已执行 REVOKE %d 条  |  %.2f 秒' % (
+        side, counts['accounts'], counts['removed_grants'], counts['revoke_statements'], counts['duration_seconds'])
+
+
 def report_step_facts(events):
     sides = {'source': '源端', 'target': '目标端'}
     forward_checks = []
@@ -254,10 +385,31 @@ def report_step_facts(events):
         action = event['action']
         side = sides.get(event.get('side'), '当前端')
         if action == 'preflight_active_transactions':
+            if 'connection_count' in event:
+                yield '%s连接统计：连接 %d，活跃 %d，空闲（Sleep）%d' % (
+                    side, event['connection_count'], event['active_count'], event['sleep_count'])
             yield '%s活跃事务样本 %d 条' % (side, len(event['transactions']))
         elif action == 'sessions_cleared':
             counts = event['counts']
             yield '%s会话清理：终止 %s 个，执行前已退出 %s 个' % (side, counts['killed'], counts['disappeared'])
+        elif action == 'session_cleanup_round':
+            yield session_cleanup_summary(side, event)
+            if event.get('sessions_file'):
+                yield '完整连接清单：' + event['sessions_file']
+        elif action == 'session_cleanup_recheck':
+            yield '%s第%d轮复查：连接 %d，事务 %d' % (
+                side, event['round'], event['connections'], event['transactions'])
+        elif action == 'session_kill_estimate':
+            for key in event.get('budget_sides', ('source', 'target')):
+                yield kill_estimate_summary(sides[key], event['plans'][key])
+            yield 'KILL 合计预估 %.2f 秒，上限 %.0f 秒' % (event['estimated_seconds'], event['limit_seconds'])
+        elif action == 'session_kill_instance':
+            yield session_kill_instance_summary(side, event)
+        elif action == 'permission_restrict_files':
+            yield '%s回收 SQL：%s' % (side, event['restrict_sql'])
+            yield '%s原授权快照 SQL：%s' % (side, event['original_grants_sql'])
+        elif action == 'permission_restrict_summary':
+            yield permission_restrict_summary(side, event)
         elif action == 'session_summary':
             yield '%s会话统计：连接 %d，活跃 %d，Sleep %d' % (
                 side, event['connection_count'], event['active_count'], event['sleep_count'])
@@ -275,12 +427,15 @@ def report_step_facts(events):
                 side, event.get('estimated_seconds', 0), event.get('total', 0))
         elif action == 'tgw_mock':
             yield 'TGW 模拟动作：' + event['message']
+        elif action == 'probe_switched':
+            yield '业务探针端点：%s → %s' % (event['previous'], event['active'])
         elif action in ('source_stop_boundary', 'target_stop_boundary', 'target_stop_boundary_reused',
                         'target_reverse_start', 'target_reverse_ready', 'r2_reverse_caught_up'):
             labels = {'source_stop_boundary': '源端停写 TSO', 'target_stop_boundary': '目标端停写 TSO',
                       'target_stop_boundary_reused': '复用目标端停写 TSO', 'target_reverse_start': '反向起点 TSO',
                       'target_reverse_ready': '反向追平要求 TSO', 'r2_reverse_caught_up': 'R2 已覆盖目标端停写 TSO'}
-            yield '%s=%s' % (labels[action], event.get('tso', event.get('target_stop_ts')))
+            point = event.get('tso', event.get('target_stop_ts'))
+            yield '%s：%s（TSO=%s）' % (labels[action], format_tso_time(point), point)
         elif action == 'auto_increment_plan_saved':
             yield '自增表 %d 张，建议刷新 %d 张，详见 auto_increment_plan.json' % (event['tables'], event['suggested'])
         elif action == 'auto_random_skipped':
@@ -294,18 +449,15 @@ def report_step_facts(events):
                     'POINT_NOT_READY': '记录未达位点'}.get(event.get('status'), '尚未就绪'),
                 event.get('required_primary_ts', '未记录'))
         elif action == 'reverse_syncpoint_skipped':
-            yield '未将 tidb_cdc.syncpoint_v1 作为自动放流门禁，使用反向 CDC API 位点；要求 TSO=%s' % (
-                event.get('required_primary_ts', '未记录'))
+            yield '反向 CDC 要求覆盖时间：%s' % format_tso_time(event.get('required_primary_ts'))
         elif action == 'forward_boundary_check':
             forward_checks.append(event)
     if forward_checks:
         last = forward_checks[-1]
         failed = sum(1 for event in forward_checks if not event.get('covered'))
         suffix = '，其中 %d 次未覆盖' % failed if failed else ''
-        yield '放流前正向位点复核 %d 次%s；最后状态=%s checkpoint=%s resolved=%s 要求覆盖=%s' % (
-            len(forward_checks), suffix, last.get('state', '未知'),
-            last.get('checkpoint_ts', '未知'), last.get('resolved_ts', '未知'),
-            last.get('boundary', '未知'))
+        yield '放流前正向位点复核 %d 次%s，最后状态=%s' % (len(forward_checks), suffix, last.get('state', '未知'))
+        yield from format_cdc_times(last.get('checkpoint_ts'), last.get('resolved_ts'), last.get('boundary'))
     counts = Counter(event['action'] for event in events)
     for action, label in [('permissions_restricted', '已复核只读权限'), ('permissions_restored', '已复核恢复权限'),
                           ('business_observation', '已记录业务连接和事务采样')]:
@@ -362,15 +514,15 @@ def format_cutover_report(state, run_dir):
         last_action = action
 
     status = state.get('status', '未知')
-    status_label = {'CHECKED': '只读检查通过', 'CHECK_FAILED': '只读检查未通过',
-                    'MANUAL_RECOVERY_REQUIRED': '流程中止，等待恢复判断',
-                    COMPLETED_STATUS: '切换编排完成，业务待核实',
-                    'R1_MOCK_TGW_BUSINESS_UNCONFIRMED': 'R1 数据库和 CDC 步骤完成，业务待核实',
-                    'R2_MOCK_TGW_BUSINESS_UNCONFIRMED': 'R2 数据库和 CDC 步骤完成，业务待核实'}.get(status)
+    status_label = STATUS_LABELS.get(status)
     lines = ['TiDB 切换步骤报告', '=' * 60,
              '批次：' + os.path.basename(os.path.abspath(run_dir)),
              '当前状态：' + ('%s（%s）' % (status_label, status) if status_label else status),
-             'TGW：模拟操作，实际权重未核验', '', '01 故障定位']
+             'TGW：模拟操作，实际权重未核验']
+    window = next((event for event in reversed(state['events']) if event['action'] == 'cutover_window'), None)
+    if window:
+        lines.append('停写窗口：' + cutover_window_summary(window))
+    lines.extend(['', '01 故障定位'])
     if last_failure:
         lines.extend(['最近中止步骤：' + last_failure['name'],
                       '时间：' + last_failure.get('end', '未记录'),
@@ -402,18 +554,21 @@ def format_cutover_report(state, run_dir):
         lines.extend('    - ' + fact for fact in report_step_facts(step['events']))
 
     lines.extend(['', '03 已记录的同步位点'])
-    for key in ('source_stop_ts', 'reverse_start_ts', 'reverse_ready_ts', 'target_stop_ts'):
+    for key, label in TSO_LABELS.items():
         if state.get(key):
-            lines.append('  %s=%s' % (key, state[key]))
+            lines.append('  %s：%s（%s=%s）' % (label, format_tso_time(state[key]), key, state[key]))
     for link in state.get('links', []):
         lines.append('  %s → %s（覆盖 %d 张表）' % (link['forward_id'], link['reverse_id'], len(link.get('tables', []))))
         for direction, label in [('forward', '正向'), ('reverse', '反向')]:
             point = link.get(direction + '_progress')
             if point:
-                lines.append('    %s已记录：checkpoint=%s resolved=%s' % (
-                    label, point.get('checkpoint_ts', '未知'), point.get('resolved_ts', '未知')))
+                lines.append('    %s CDC 位点' % label)
+                checkpoint, resolved = point.get('checkpoint_ts'), point.get('resolved_ts')
+                for text, tso in zip(format_cdc_times(checkpoint, resolved), (checkpoint, resolved)):
+                    lines.append('      %s（TSO=%s）' % (text, tso or '未取得'))
         if link.get('reverse_syncpoint'):
-            lines.append('    反向 Syncpoint：primary_ts=%s secondary_ts=%s' % tuple(link['reverse_syncpoint'][:2]))
+            for label, value in zip(('上游时间', '下游时间'), link['reverse_syncpoint']):
+                lines.append('    反向 Syncpoint %s：%s（TSO=%s）' % (label, format_tso_time(value), value))
     lines.extend(['', '04 人工处理与断点命令'])
     config_path = state.get('config_path', 'config.cutover.ini')
     if state.get('recovery_path'):
@@ -423,7 +578,8 @@ def format_cutover_report(state, run_dir):
             lines.append('%s核实命令：' % candidate)
             lines.append('  ' + command_line('cutover-rollback', config_path, run_dir,
                                                ('--rollback', candidate)))
-        if state.get('target_may_have_writes'):
+        if state.get('target_may_have_writes') and not (
+                state.get('workflow_version') == WORKFLOW_VERSION and TARGET_RELEASE_STEP in state.get('steps', [])):
             lines.append('目标可能已经写入，完成 R2 前不要执行断点续跑。')
         else:
             lines.append('人工处理后继续未完成步骤：')
@@ -453,6 +609,9 @@ def load_options(config):
         options['syncpoint_poll_interval'] = parse_duration(section['syncpoint_poll_interval'])
     if 'forward_recheck_timeout' in section:
         options['forward_recheck_timeout'] = parse_duration(section['forward_recheck_timeout'])
+    traffic_path = section.get('traffic_state_file', '').strip()
+    if traffic_path:
+        options['traffic_state_file'] = resolve_state_path(traffic_path, config['config_path'])
     options['max_lag'] = parse_duration(section.get('max_lag', '1m'))
     options['forward_api_url'] = section.get('forward_api_url', config.get('cdc_api_url', '')).rstrip('/')
     options['reverse_api_url'] = section.get('reverse_api_url', '').rstrip('/')
@@ -514,6 +673,14 @@ class Backend(object):
     def tso(self, side):
         return get_current_tso(self.config, self.config[side])
 
+    def parse_tso_times(self, side, values):
+        sql = "SET SESSION time_zone = '+08:00'; SELECT " + ', '.join('TIDB_PARSE_TSO(%d)' % value for value in values)
+        rows = self.rows(side, sql, timeout=TSO_DISPLAY_TIMEOUT)
+        if len(rows) != 1 or len(rows[0]) != len(values):
+            return {}
+        return {value: text[:23] for value, text in zip(values, rows[0])
+                if re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3,6}', text)}
+
     def accounts(self, side):
         rows = self.rows(side, 'SELECT User, Host, account_locked FROM mysql.user')
         return {account(r[0], r[1]): {'user': r[0], 'host': r[1], 'locked': r[2] == 'Y'} for r in rows}
@@ -528,7 +695,8 @@ class Backend(object):
         return sessions
 
     def transactions(self, side):
-        return self.rows(side, 'SELECT USER, SESSION_ID FROM information_schema.CLUSTER_TIDB_TRX')
+        return self.rows(side, 'SELECT USER, SESSION_ID FROM information_schema.CLUSTER_TIDB_TRX '
+                         'WHERE SESSION_ID > 0 AND SESSION_ID <> CONNECTION_ID()')
 
     def tidb_instances(self, side):
         rows = self.rows(side, "SELECT INSTANCE FROM information_schema.CLUSTER_INFO WHERE TYPE = 'tidb'")
@@ -570,43 +738,46 @@ class Backend(object):
         return {instance: result.get(instance, []) for instance in instances}
 
     def kill_sessions_concurrent(self, side, pending_by_instance):
-        counts = {instance: len(sessions) for instance, sessions in pending_by_instance.items()}
-        total = sum(counts.values())
-        workers = max(1, len(counts))
-        estimated = max(counts.values(), default=0) * KILL_SECONDS_PER_CONNECTION
-        if estimated > KILL_ESTIMATE_RESTART_LIMIT:
-            return {'strategy': 'restart_tidb', 'total': total, 'workers': workers,
-                    'estimated_seconds': estimated, 'counts': counts,
-                    'killed': 0, 'disappeared': 0}
+        plan = estimate_session_kill(pending_by_instance)
+        if plan['estimated_seconds'] > KILL_ESTIMATE_RESTART_LIMIT:
+            return dict(plan, strategy='restart_tidb', killed=0, disappeared=0)
 
         def kill_instance(instance, sessions):
-            connection = self._instance_connection(side, instance)
+            started = time.monotonic()
             killed = disappeared = 0
-            for session in sessions:
-                identifier = session['id']
-                if not str(identifier).isdigit():
-                    raise CutoverError('无效会话 ID：' + str(identifier))
-                try:
-                    _run_mysql(self.config, connection, 'KILL TIDB CONNECTION %s' % identifier)
-                    killed += 1
-                except Exception:
-                    remaining = self._local_sessions(side, instance)
-                    if any(str(item['id']) == str(identifier) for item in remaining):
-                        raise
-                    disappeared += 1
-            return killed, disappeared
+            error = None
+            try:
+                connection = self._instance_connection(side, instance)
+                for session in sessions:
+                    identifier = session['id']
+                    if not str(identifier).isdigit():
+                        raise CutoverError('无效会话 ID：' + str(identifier))
+                    try:
+                        _run_mysql(self.config, connection, 'KILL TIDB CONNECTION %s' % identifier)
+                        killed += 1
+                    except Exception:
+                        remaining = self._local_sessions(side, instance)
+                        if any(str(item['id']) == str(identifier) for item in remaining):
+                            raise
+                        disappeared += 1
+            except Exception as exc:
+                error = exc
+            return {'instance': instance, 'pending_count': len(sessions), 'killed': killed,
+                    'disappeared': disappeared, 'duration_seconds': time.monotonic() - started,
+                    'error': error}
 
-        killed = disappeared = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        instance_results = {instance: {'instance': instance, 'pending_count': 0, 'killed': 0,
+                                      'disappeared': 0, 'duration_seconds': 0.0, 'error': None}
+                            for instance, count in plan['counts'].items() if not count}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, plan['workers'])) as pool:
             futures = [pool.submit(kill_instance, instance, sessions)
                        for instance, sessions in pending_by_instance.items() if sessions]
             for future in concurrent.futures.as_completed(futures):
                 result = future.result()
-                killed += result[0]
-                disappeared += result[1]
-        return {'strategy': 'kill', 'total': total, 'workers': workers,
-                'estimated_seconds': estimated, 'counts': counts,
-                'killed': killed, 'disappeared': disappeared}
+                instance_results[result['instance']] = result
+        return dict(plan, strategy='kill', killed=sum(result['killed'] for result in instance_results.values()),
+                    disappeared=sum(result['disappeared'] for result in instance_results.values()),
+                    instances=[instance_results[instance] for instance in sorted(instance_results)])
 
     def transaction_details(self, side):
         rows = self.rows(side, 'SELECT INSTANCE,SESSION_ID,USER,DB,STATE, '
@@ -661,7 +832,7 @@ class Cutover(object):
         except OSError:
             console('[警告] 中文报告写入失败，可用 cutover-report 读取批次状态生成。', 'warning', stream=sys.stderr)
             return
-        console('中文步骤报告（开头为故障定位）：' + path)
+        console('步骤报告  ' + path)
 
     def wait(self, label, callback, timeout, interval=None, report=None):
         started = time.monotonic()
@@ -686,12 +857,12 @@ class Cutover(object):
                 next_report = current + 5
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
 
-    def confirm(self, label):
+    def confirm(self):
         if self.options['execution_mode'] == 'interactive':
             if not sys.stdin.isatty():
                 raise CutoverError('交互模式需要终端')
             while True:
-                answer = input(label + '，输入 yes 继续：').strip()
+                answer = input('  确认执行，输入 yes 继续：').strip()
                 if answer == 'yes':
                     return
                 if re.search(r'[\x00-\x1f\x7f]', answer):
@@ -700,16 +871,17 @@ class Cutover(object):
                     console('[提示] 未收到有效的确认词 yes，当前步骤未执行，请重新输入。', 'warning')
 
     def step(self, name, action, update_status=True, require_confirmation=True):
+        section('%02d  %s' % (len(self.state['steps']) + 1, name))
         try:
             if require_confirmation:
-                self.confirm(name)
+                self.confirm()
         except (CutoverError, EOFError, KeyboardInterrupt) as exc:
             reason = failure_reason(exc)
             self.event('step_not_confirmed', step=name, reason=reason)
             console('[未执行] %s：%s' % (name, reason), 'error', stream=sys.stderr)
             raise
         started = time.monotonic()
-        console('[开始] %s；时间 %s' % (name, now()))
+        console('[开始] ' + now().split('.')[0])
         try:
             if update_status:
                 self.state['status'] = name
@@ -718,13 +890,13 @@ class Cutover(object):
         except (Exception, KeyboardInterrupt) as exc:
             duration = round(time.monotonic() - started, 6)
             reason = failure_reason(exc)
-            console('[失败] %s；耗时 %.2f 秒；%s' % (name, duration, reason), 'error')
+            console('[失败] %s  |  %.2f 秒\n  原因  %s' % (name, duration, reason), 'error')
             self.event('step_failed', step=name, duration_seconds=duration, reason=reason)
             raise
         duration = round(time.monotonic() - started, 6)
         self.state['steps'].append(name)
         self.event('step_completed', step=name, duration_seconds=duration)
-        console('[完成] %s；耗时 %.2f 秒' % (name, duration), 'ok')
+        console('[完成] %s  |  %.2f 秒' % (name, duration), 'ok')
 
     def snapshot_accounts(self, side):
         accounts = self.backend.accounts(side)
@@ -809,6 +981,8 @@ class Cutover(object):
     def preflight(self):
         if self.state['status'] != 'NEW':
             raise CutoverError('该批次已执行，不能重复启动；请查看状态或执行回退')
+        if self.check_probe_state('first'):
+            console('[通过] 业务探针联动已就绪：' + self.options['traffic_state_file'], 'ok')
         for side, label in [('source', '源端'), ('target', '目标端')]:
             console('[检查] %s账号和权限快照' % label)
             self.snapshot_accounts(side)
@@ -817,6 +991,9 @@ class Cutover(object):
                     (label, len(accounts), sum(info['protected'] for info in accounts.values())), 'ok')
         self.business_users('source')
         self.business_users('target')
+        if self.state.get('workflow_version', WORKFLOW_VERSION) == WORKFLOW_VERSION:
+            console('[说明] 放流后回收原源端写权限。演练期间须确保原源端没有绕过 TGW 的业务写入，且两端不执行业务 DDL。', 'warning')
+        console('[说明] 会话清理覆盖当前端全部已有 SQL 连接（含 Sleep），保护名单用于权限处理。', 'warning')
         topology = {}
         for side in ('source', 'target'):
             nodes = self.backend.rows(side, "SELECT INSTANCE FROM information_schema.CLUSTER_INFO WHERE TYPE = 'pd'")
@@ -831,19 +1008,54 @@ class Cutover(object):
         # Refuse ambiguous topology and unsupported global kill before any mutation.
         if self.config['source']['host'] == self.config['target']['host'] and int(self.config['source']['port']) == int(self.config['target']['port']):
             raise CutoverError('源端和目标端连接相同')
+        kill_plans = {}
         for side in ('source', 'target'):
             kill_config = self.backend.rows(side, "SHOW CONFIG WHERE TYPE = 'tidb' AND NAME = 'enable-global-kill'")
             if not kill_config or any(row[-1].lower() not in ('1', 'on', 'true') for row in kill_config):
                 raise CutoverError('需要启用 Global Kill；当前版本须先完成兼容验证')
-            self.backend.sessions(side)
-            self.sample_active_transactions(side)
+            kill_plans[side] = self.sample_active_transactions(side)
             self.backend.tso(side)  # Capability check only; capture stop boundaries again AFTER stopping writes.
+        self.check_kill_budget(kill_plans, 'preflight')
         self.state['status'] = 'CHECKED'
         self.event('preflight_passed')
 
+    def session_groups(self, side):
+        grouped = getattr(self.backend, 'sessions_by_instance', None)
+        if grouped:
+            return grouped(side)
+        fallback = {}
+        for session in self.backend.sessions(side):
+            fallback.setdefault(session.get('instance', '<unknown>'), []).append(session)
+        return fallback
+
+    def check_kill_budget(self, plans, phase):
+        budget_sides = ('source',) if self.state.get('workflow_version', WORKFLOW_VERSION) == WORKFLOW_VERSION else ('source', 'target')
+        scope = '源端 KILL' if budget_sides == ('source',) else '两端 KILL 合计'
+        labels = {'source': '源端', 'target': '目标端'}
+        estimated = round(sum(plans[side]['estimated_seconds'] for side in budget_sides), 6)
+        over_limit = estimated > KILL_ESTIMATE_RESTART_LIMIT
+        self.event('session_kill_estimate', plans=plans, phase=phase, estimated_seconds=estimated,
+                   limit_seconds=KILL_ESTIMATE_RESTART_LIMIT, over_limit=over_limit, budget_sides=list(budget_sides))
+        if phase == 'preflight' or over_limit:
+            console('[KILL 预估] 按 %.0f 毫秒/连接估算，节点间并发，同节点逐条' % (
+                KILL_SECONDS_PER_CONNECTION * 1000))
+            for side in budget_sides:
+                console(kill_estimate_summary(labels[side], plans[side]))
+        console('[窗口预算] %s %.2f/%.0f 秒  |  摘流至放流目标 ≤ %.0f 秒' % (
+            scope, estimated, KILL_ESTIMATE_RESTART_LIMIT, CUTOVER_WINDOW_TARGET), 'warning' if over_limit else 'ok')
+        if over_limit:
+            distribution = '，'.join('%s %s' % (labels[side], ', '.join('%s=%d' % item for item in sorted(plans[side]['counts'].items())))
+                                     for side in budget_sides if plans[side]['total'])
+            raise CutoverError('%s预估 %.2f 秒，超过 %.0f 秒上限；请先安排 TiDB Server 重启清会话方案。节点分布：%s' % (
+                scope, estimated, KILL_ESTIMATE_RESTART_LIMIT, distribution))
+
     def sample_active_transactions(self, side):
         label = '源端' if side == 'source' else '目标端'
-        console('[检查] 切换前%s活跃事务' % label)
+        console('[检查] 切换前%s连接及活跃事务' % label)
+        groups = self.session_groups(side)
+        sessions = [session for group in groups.values() for session in group]
+        sleep_count = count_sleep_sessions(sessions)
+        active_count = len(sessions) - sleep_count
         rows = self.backend.rows(side, 'SELECT INSTANCE,SESSION_ID,USER,DB,STATE, '
             'TIMESTAMPDIFF(SECOND, START_TIME, CURRENT_TIMESTAMP(6)) AS AGE_SECONDS, MEM_BUFFER_KEYS,MEM_BUFFER_BYTES '
             'FROM information_schema.CLUSTER_TIDB_TRX WHERE NOT (SESSION_ID <=> CONNECTION_ID()) '
@@ -852,14 +1064,17 @@ class Cutover(object):
         if any(len(row) != len(fields) for row in rows):
             raise CutoverError('%s活跃事务查询返回格式异常' % label)
         self.event('preflight_active_transactions', side=side, sample_limit=20,
+                   connection_count=len(sessions), active_count=active_count, sleep_count=sleep_count,
                    transactions=[dict(zip(fields, row)) for row in rows])
-        if not rows:
-            console('[通过] %s未发现活跃事务' % label, 'ok')
-            return
-        console('[警告] %s活跃事务 %d 条样本，按写缓冲大小取前 20 条，阈值待定' % (label, len(rows)), 'warning')
+        console('[会话] %s连接总数=%d，活跃连接=%d，空闲连接（Sleep）=%d，活跃事务样本=%d' % (
+            label, len(sessions), active_count, sleep_count, len(rows)), 'warning' if rows else 'ok')
+        if rows:
+            console('[警告] %s活跃事务 %d 条样本，按写缓冲大小取前 20 条，阈值待定' % (label, len(rows)), 'warning')
         for instance, session, user, database, state, seconds, keys, size in rows:
             console('  节点=%s 连接=%s 用户=%s 库=%s 状态=%s 时长=%s 秒 写缓冲=%s 字节/%s 键' %
                     (instance, session, user, database, state, seconds, size, keys), 'warning')
+
+        return estimate_session_kill(groups)
 
     def business_users(self, side):
         snapshot = self.state['accounts'][side]
@@ -869,10 +1084,22 @@ class Cutover(object):
             raise CutoverError('同名账号存在保护/非保护 host 混用，无法可靠识别会话：' + ', '.join(sorted(users & protected)))
         return users
 
+    def write_session_list(self, side, round_no, sessions):
+        name = 'sessions_%s_round%02d_%s.tsv' % (side, round_no, uuid.uuid4().hex[:8])
+        path = os.path.join(self.run_dir, name)
+        fields = ('instance', 'id', 'user', 'host', 'command', 'seconds', 'txn')
+
+        def write(handle):
+            writer = csv.writer(handle, delimiter='\t', lineterminator='\n')
+            writer.writerow(fields)
+            writer.writerows([session.get(field) for field in fields] for session in sessions)
+
+        atomic_write(path, write)
+        return path
+
     def kill_sessions(self, side, verify=True):
-        users = self.business_users(side)
         snapshot = self.backend.sessions(side)
-        sleep_count = sum(1 for session in snapshot if str(session.get('command', '')).lower() == 'sleep')
+        sleep_count = count_sleep_sessions(snapshot)
         active_count = len(snapshot) - sleep_count
         top_transactions = self.backend.transaction_details(side)
         side_name = '源端' if side == 'source' else '目标端'
@@ -894,47 +1121,41 @@ class Cutover(object):
         counts = {'killed': 0, 'disappeared': 0}
         displayed = set()
         rounds = [0]
-        def session_groups():
-            grouped = getattr(self.backend, 'sessions_by_instance', None)
-            if grouped:
-                return grouped(side)
-            fallback = {}
-            for session in self.backend.sessions(side):
-                fallback.setdefault(session.get('instance', '<unknown>'), []).append(session)
-            return fallback
         def clean():
             rounds[0] += 1
-            groups = session_groups()
-            sessions = [session for rows in groups.values() for session in rows]
-            # Unexpected new account may bypass the original permission snapshot.
-            known = set(v['user'] for v in self.state['accounts'][side].values())
-            if any(s['user'] not in known for s in sessions):
-                raise CutoverError('检测到快照外的新账号会话')
-            pending = [s for s in sessions if s['user'] in users]
+            groups = self.session_groups(side)
+            # All sessions on this side are cleared, regardless of account or command.
+            pending = [session for rows in groups.values() for session in rows]
             transactions = self.backend.transactions(side)
-            console('[会话清理] %s第%d轮，待处理业务连接=%d，业务事务=%d' %
-                    (side_name, rounds[0], len(pending), len(transactions)), 'warning')
+            round_counts = {
+                'round': rounds[0], 'pending_count': len(pending),
+                'pending_sleep_count': count_sleep_sessions(pending), 'transaction_count': len(transactions),
+            }
+            sessions_file = self.write_session_list(side, rounds[0], pending) if len(pending) > SESSION_PREVIEW_LIMIT else None
+            self.event('session_cleanup_round', side=side, sessions=pending, sessions_file=sessions_file, **round_counts)
+            console('[会话清理] ' + session_cleanup_summary(side_name, round_counts), 'warning')
             new = [s for s in pending if (s['instance'], s['id']) not in displayed]
             if new:
-                lines = ['[即将清理] %s %d 个待处理业务连接（新发现 %d 个）' %
-                         (side_name, len(pending), len(new))]
-                for session in new:
+                lines = ['[即将清理] %s新发现 %d 条连接，显示前 %d 条' %
+                         (side_name, len(new), min(len(new), SESSION_PREVIEW_LIMIT))]
+                for session in new[:SESSION_PREVIEW_LIMIT]:
                     lines.append('  ID=%s 用户=%s 来源=%s 节点=%s 命令=%s 时长=%s秒 事务=%s' % tuple(
                         json.dumps(session[field], ensure_ascii=False) for field in
                         ('id', 'user', 'host', 'instance', 'command', 'seconds', 'txn')))
-                    displayed.add((session['instance'], session['id']))
+                displayed.update((session['instance'], session['id']) for session in new)
+                if len(new) > SESSION_PREVIEW_LIMIT:
+                    lines.append('  其余 %d 条见本轮完整清单。' % (len(new) - SESSION_PREVIEW_LIMIT))
                 console('\n'.join(lines), 'warning')
+            if sessions_file:
+                console('[完整清单] 可在另一个终端查看本批次、本轮 %d 条连接\n  less -S %s' %
+                        (len(pending), shlex.quote(sessions_file)))
             if pending and not self.state.get('session_kill_attempted'):
                 self.state['session_kill_attempted'] = True
                 self.save()
             if pending:
-                pending_by_instance = {
-                    instance: [session for session in rows if session['user'] in users]
-                    for instance, rows in groups.items()
-                }
                 concurrent_kill = getattr(self.backend, 'kill_sessions_concurrent', None)
                 if concurrent_kill:
-                    result = concurrent_kill(side, pending_by_instance)
+                    result = concurrent_kill(side, groups)
                     console('[会话清理] %s本轮待 KILL=%d，TiDB Server 并发数=%d，预计耗时 %.2f 秒' %
                             (side_name, result['total'], result['workers'], result['estimated_seconds']), 'warning')
                     if result['strategy'] == 'restart_tidb':
@@ -946,6 +1167,15 @@ class Cutover(object):
                                            (side_name, result['estimated_seconds'], instances))
                     counts['killed'] += result['killed']
                     counts['disappeared'] += result['disappeared']
+                    for outcome in result['instances']:
+                        detail = {key: value for key, value in outcome.items() if key != 'error'}
+                        detail.update(round=rounds[0], reason=failure_reason(outcome['error']) if outcome['error'] else '')
+                        self.event('session_kill_instance', side=side, **detail)
+                        console('[节点 KILL] ' + session_kill_instance_summary(side_name, detail),
+                                'error' if outcome['error'] else 'ok')
+                    error = next((outcome['error'] for outcome in result['instances'] if outcome['error']), None)
+                    if error:
+                        raise error
                 else:
                     for session in pending:
                         identifier = session['id']
@@ -953,7 +1183,16 @@ class Cutover(object):
                             raise CutoverError('无效会话 ID')
                         self.backend.sql(side, 'KILL TIDB CONNECTION %s' % identifier)
                         counts['killed'] += 1
-            return not pending and not any(r[0] in users for r in transactions)
+                if verify:
+                    connections = len(self.backend.sessions(side))
+                    remaining_transactions = len(self.backend.transactions(side))
+                    cleared = connections == 0 and remaining_transactions == 0
+                    self.event('session_cleanup_recheck', side=side, round=rounds[0],
+                               connections=connections, transactions=remaining_transactions)
+                    console('[复查] %s连接 %d  |  事务 %d' % (side_name, connections, remaining_transactions),
+                            'ok' if cleared else 'warning')
+                    return cleared
+            return not pending and not transactions
         if not verify:
             clean()
         else:
@@ -966,46 +1205,81 @@ class Cutover(object):
                     console('[等待] %s第%d轮清理完成，5 秒后复查' % (side_name, round_no), 'warning')
                     time.sleep(5)
             if not completed:
-                remaining_sessions = [s for s in self.backend.sessions(side) if s['user'] in users]
-                remaining_transactions = [r for r in self.backend.transactions(side) if r[0] in users]
+                remaining_sessions = self.backend.sessions(side)
+                remaining_transactions = self.backend.transactions(side)
                 self.event('session_kill_exhausted', side=side, rounds=4,
                            remaining_sessions=remaining_sessions,
                            remaining_transactions=remaining_transactions)
-                raise CutoverError('%s会话清理超过 4 轮仍未完成：剩余业务连接 %d 个，业务事务 %d 个；请核查 Kill 权限、长事务和新连接' %
+                raise CutoverError('%s会话清理超过 4 轮仍未完成：剩余连接 %d 个，事务 %d 个；请核查 Kill 权限、长事务和新连接' %
                                    (side_name, len(remaining_sessions), len(remaining_transactions)))
         self.event('sessions_cleared', side=side, counts=counts)
         console('[完成] %s会话处理：终止 %s，执行前退出 %s' %
                 (side_name, counts['killed'], counts['disappeared']), 'ok')
 
     def restrict(self, side):
-        if set(self.backend.accounts(side)) != set(self.state['accounts'][side]):
+        snapshot = self.state['accounts'][side]
+        if set(self.backend.accounts(side)) != set(snapshot):
             raise CutoverError('账号清单发生变化，停止回收')
-        for who, info in self.state['accounts'][side].items():
-            if info['protected']:
-                continue
-            entry = [side, who]
-            if entry not in self.state['modified_accounts']:
-                self.state['modified_accounts'].append(entry)
-                self.save()  # write intent BEFORE issuing the first mutating SQL
-            current = self.backend.grants(side, who)
-            current_plan = permission_plan(who, current,
-                {w: i['grants'] for w, i in self.state['accounts'][side].items()})
-            for role in current_plan['roles']:
-                self.backend.sql(side, 'REVOKE %s FROM %s' % (role, who))
-            # Explicitly revoke direct grant groups too, including dynamic grants.
-            for stmt in current:
-                m = re.match(r'^GRANT (.+) ON (.+) TO (.+?)(?: WITH GRANT OPTION)?$', stmt, re.I)
-                if m and m.group(1).upper() != 'USAGE':
-                    self.backend.sql(side, 'REVOKE %s ON %s FROM %s' % (m.group(1), m.group(2), who))
-            self.backend.sql(side, 'REVOKE ALL PRIVILEGES, GRANT OPTION FROM ' + who)
-            for stmt in info['plan']['read_grants']:
-                self.backend.sql(side, stmt)
-            current = self.backend.grants(side, who)
-            expected = grant_signature(info['plan']['read_grants'])
-            actual = grant_signature(current)
-            if actual != expected:
-                raise CutoverError('只读权限复核失败：' + who)
-            self.event('permissions_restricted', side=side, account=who)
+        started = time.monotonic()
+        label = '源端' if side == 'source' else '目标端'
+        candidates = {who: info for who, info in snapshot.items() if not info['protected']}
+        counts = {'accounts': 0, 'removed_grants': 0, 'revoke_statements': 0}
+        if candidates:
+            suffix = side + '_' + uuid.uuid4().hex[:8] + '.sql'
+            restrict_path = os.path.join(self.run_dir, 'permissions_restrict_' + suffix)
+            original_path = os.path.join(self.run_dir, 'permissions_original_grants_' + suffix)
+            role_grants = {who: info['grants'] for who, info in snapshot.items()}
+
+            def write_original(handle):
+                handle.write('-- Original grants and default roles from the batch snapshot.\n'
+                             '-- For review. Use the batch recovery workflow to restore permissions.\n')
+                for who, info in candidates.items():
+                    statements = info['grants'] + [default_role_sql(who, info.get('default_roles', []))]
+                    handle.write('\n' + ';\n'.join(statements) + ';\n')
+
+            atomic_write(original_path, write_original)
+            fd = os.open(restrict_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as sql_file:
+                sql_file.write('-- Statements recorded before execution. VERIFIED marks accounts checked successfully.\n')
+                sql_file.flush()
+                self.event('permission_restrict_files', side=side, restrict_sql=restrict_path,
+                           original_grants_sql=original_path)
+                console('[权限回收] %s待处理账号 %d 个\n  回收 SQL        %s\n  原授权快照 SQL  %s' % (
+                    label, len(candidates), restrict_path, original_path))
+                for who, info in candidates.items():
+                    current = self.backend.grants(side, who)
+                    current_plan = permission_plan(who, current, role_grants)
+                    revokes = ['REVOKE %s FROM %s' % (role, who) for role in current_plan['roles']]
+                    # Explicitly revoke direct grant groups too, including dynamic grants.
+                    for stmt in current:
+                        match = re.match(r'^GRANT (.+) ON (.+) TO (.+?)(?: WITH GRANT OPTION)?$', stmt, re.I)
+                        if match and match.group(1).upper() != 'USAGE':
+                            revokes.append('REVOKE %s ON %s FROM %s' % (match.group(1), match.group(2), who))
+                    revokes.append('REVOKE ALL PRIVILEGES, GRANT OPTION FROM ' + who)
+                    read_grants = info['plan']['read_grants']
+                    statements = revokes + read_grants
+                    sql_file.write('\n' + ';\n'.join(statements) + ';\n')
+                    sql_file.flush()
+                    entry = [side, who]
+                    if entry not in self.state['modified_accounts']:
+                        self.state['modified_accounts'].append(entry)
+                        self.save()  # Persist intent before issuing the first mutating SQL.
+                    for statement in statements:
+                        self.backend.sql(side, statement)
+                    actual = grant_signature(self.backend.grants(side, who))
+                    if actual != grant_signature(read_grants):
+                        raise CutoverError('只读权限复核失败：' + who)
+                    removed_grants = len(grant_signature(current) - actual)
+                    counts['accounts'] += 1
+                    counts['removed_grants'] += removed_grants
+                    counts['revoke_statements'] += len(revokes)
+                    self.event('permissions_restricted', side=side, account=who, removed_grants=removed_grants,
+                               revoke_statements=len(revokes))
+                    sql_file.write('-- VERIFIED\n')
+                    sql_file.flush()
+        counts['duration_seconds'] = time.monotonic() - started
+        self.event('permission_restrict_summary', side=side, **counts)
+        console('[权限回收] ' + permission_restrict_summary(label, counts), 'ok')
 
     def restore(self, side):
         for entry in self.state['modified_accounts']:
@@ -1042,7 +1316,7 @@ class Cutover(object):
             self.backend.sql(side, 'REVOKE ALL PRIVILEGES, GRANT OPTION FROM ' + who)
             for stmt in info['grants']:
                 self.backend.sql(side, stmt)
-        self.backend.sql(side, 'SET DEFAULT ROLE %s TO %s' % (', '.join(info['default_roles']) or 'NONE', who))
+        self.backend.sql(side, default_role_sql(who, info['default_roles']))
         actual = grant_signature(self.backend.grants(side, who))
         expected = grant_signature(info['grants'])
         if actual != expected:
@@ -1056,29 +1330,72 @@ class Cutover(object):
             raise CutoverError('默认角色恢复复核失败')
         self.event('permissions_restored', side=side, account=who)
 
-    def tgw(self, label, verify_zero=()):
+    def check_probe_state(self, *expected):
+        path = self.options.get('traffic_state_file')
+        if not path:
+            return None
+        try:
+            state = read_endpoint_state(path)
+        except TrafficError as exc:
+            raise CutoverError(str(exc))
+        if state is None:
+            raise CutoverError('业务探针状态文件不存在：%s；请先用 config.traffic.ini 初始化端点' % path)
+        if state['active'] not in expected:
+            raise CutoverError('业务探针当前为 %s，期望 %s；请核对状态文件：%s' % (
+                state['active'], ' 或 '.join(expected), path))
+        return state['active']
+
+    def tgw(self, label, verify_zero=(), probe_transition=None):
         # Deliberately an echo equivalent, no arbitrary shell interpolation.
-        console('[模拟执行] ' + label + '；未读取实际 TGW 权重', 'warning')
+        console('[TGW 模拟] ' + label + '（实际权重待核验）', 'warning')
         self.event('tgw_mock', message=label)
+        if verify_zero:
+            console('模拟期望权重  ' + '  ·  '.join(
+                ('源端' if side == 'source' else '目标端') + '=0' for side in verify_zero))
         for side in verify_zero:
-            side_name = '源端' if side == 'source' else '目标端'
-            console('[模拟检查] echo "查询 TGW %s权重，期望为 0"；实际权重未核验' % side_name, 'warning')
             self.event('tgw_weight_check_mock', side=side, expected_weight=0, result='UNVERIFIED')
+        if probe_transition:
+            previous, active = probe_transition
+            current = self.check_probe_state(previous, active)
+            if current is not None:
+                if current != active:
+                    try:
+                        write_endpoint_state(self.options['traffic_state_file'], active, label)
+                    except OSError as exc:
+                        raise CutoverError('更新业务探针端点失败：%s' % exc)
+                self.event('probe_switched', previous=current, active=active)
+                console('[探针] active=%s → %s' % (current, active), 'ok')
+
+    def tso_display_times(self, side, points):
+        values = sorted({positive_tso(point) for point in points} - {0})
+        parse = getattr(self.backend, 'parse_tso_times', None)
+        if not values or not parse:
+            return {}
+        try:
+            return parse(side, values)
+        except (CommandError, OSError):
+            # Display should remain available when the best-effort SQL query fails.
+            return {}
+
+    def print_tso(self, label, side, value):
+        console('[位点] %s  %s' % (label, format_tso_time(value, self.tso_display_times(side, [value]))), 'ok')
 
     def report_feed_progress(self, direction, boundary):
-        for link in self.state['links']:
-            state = link.get(direction + '_progress')
-            if not state:
-                continue
+        feeds = [(link[direction + '_id'], link[direction + '_progress']) for link in self.state['links']
+                 if link.get(direction + '_progress')]
+        points = [boundary] + [value for _, state in feeds for value in progress(state)]
+        parsed = self.tso_display_times('source' if direction == 'forward' else 'target', points) if feeds else {}
+        for feed_id, state in feeds:
             checkpoint, resolved = progress(state)
             covered = min(checkpoint, resolved) >= int(boundary) > 0
             failed = state['has_error'] or state['state'] in ('failed', 'error', 'finished') or (
                 direction == 'forward' and state['state'] == 'stopped')
             level = 'error' if failed else 'ok' if covered and state['state'] == 'normal' else 'warning'
-            console('  %s CDC %s：状态=%s checkpoint=%s resolved=%s 要求覆盖=%s；%s' %
-                    ('正向' if direction == 'forward' else '反向', link[direction + '_id'],
-                     state['state'], state['checkpoint_ts'], state['resolved_ts'], boundary,
-                     '任务异常' if failed else '位点已覆盖' if covered else '位点尚未覆盖'), level)
+            message = '%s CDC %s  |  %s  |  %s' % (
+                '正向' if direction == 'forward' else '反向', feed_id,
+                state['state'], '任务异常' if failed else '位点已覆盖' if covered else '位点尚未覆盖')
+            message += '\n  ' + '\n  '.join(format_cdc_times(checkpoint, resolved, boundary, parsed))
+            console(message, level)
 
     def wait_feeds(self, direction, boundary):
         key = 'forward_id' if direction == 'forward' else 'reverse_id'
@@ -1124,8 +1441,9 @@ class Cutover(object):
                        attempt=attempts)
             self.save()
             if detail.get('error') or detail.get('state') in ('failed', 'error', 'finished'):
-                raise CutoverError('正向任务异常，放流前复核失败：%s；状态=%s checkpoint=%s resolved=%s' %
-                                   (link['forward_id'], detail.get('state'), checkpoint, resolved))
+                times = '；'.join(format_cdc_times(checkpoint, resolved, boundary))
+                raise CutoverError('正向任务异常，放流前复核失败：%s；状态=%s。%s' % (
+                    link['forward_id'], detail.get('state'), times))
             if detail.get('state') not in ('normal', 'stopped'):
                 raise CutoverError('正向任务状态无法确认，放流前复核失败：%s；状态=%s' %
                                    (link['forward_id'], detail.get('state')))
@@ -1135,17 +1453,19 @@ class Cutover(object):
                 raise CutoverError('正向任务状态与原批次不符：' + link['forward_id'])
             if covered:
                 if attempts > 1:
-                    console('[通过] 正向任务 %s 放流前复核通过；重试 %d 次后 checkpoint=%s resolved=%s' %
-                            (link['forward_id'], attempts, checkpoint, resolved), 'ok')
+                    parsed = self.tso_display_times('source', [checkpoint, resolved, boundary])
+                    times = '\n  '.join(format_cdc_times(checkpoint, resolved, boundary, parsed))
+                    console('[通过] 正向任务 %s 放流前复核通过（第 %d 次）\n  %s' % (link['forward_id'], attempts, times), 'ok')
                 return detail
             current = time.monotonic()
             if current >= deadline:
-                raise CutoverError('正向任务不再覆盖原停写位点：%s；状态=%s checkpoint=%s resolved=%s 要求覆盖=%s；已复核%d次' %
-                                   (link['forward_id'], detail.get('state'), checkpoint, resolved,
-                                    boundary, attempts))
-            console('[等待] 正向任务 %s 放流前复核；状态=%s checkpoint=%s resolved=%s 要求覆盖=%s；第%d次，剩余 %.2f 秒' %
-                    (link['forward_id'], detail.get('state'), checkpoint, resolved, boundary,
-                     attempts, deadline - current), 'warning')
+                times = '；'.join(format_cdc_times(checkpoint, resolved, boundary))
+                raise CutoverError('正向任务不再覆盖原停写位点：%s；状态=%s；已复核%d次。%s' % (
+                    link['forward_id'], detail.get('state'), attempts, times))
+            parsed = self.tso_display_times('source', [checkpoint, resolved, boundary])
+            times = '\n  '.join(format_cdc_times(checkpoint, resolved, boundary, parsed))
+            console('[等待] 正向任务 %s 放流前复核；状态=%s；第%d次，剩余 %.2f 秒\n  %s' % (
+                link['forward_id'], detail.get('state'), attempts, deadline - current, times), 'warning')
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
 
     def wait_r2_reverse(self, boundary):
@@ -1233,22 +1553,27 @@ class Cutover(object):
                            'status': 'REVIEW_ONLY', 'tables': plan})
         needed = sum(item['suggested_sql'] is not None for item in plan)
         self.event('auto_increment_plan_saved', path=path, tables=len(plan), suggested=needed)
-        console('[清单] 自增表 %d 张，建议刷新 %d 张；未执行 DDL：%s' % (len(plan), needed, path),
-                'warning' if needed else 'ok')
+        console('[自增清单] 覆盖 %d 张表，建议刷新 %d 张' % (len(plan), needed), 'warning' if needed else 'ok')
         self.event('auto_random_skipped', reason='AUTO_RANDOM 不属于 AUTO_INCREMENT 刷新范围，不执行刷新')
-        console('[情况] AUTO_RANDOM 不纳入自增刷新，按 TiDB 自动分配策略处理', 'ok')
         if needed:
+            console('刷新清单  ' + path, 'warning')
             raise CutoverError('目标端自增分配位点落后；核对清单并刷新后，使用原批次续跑复核')
 
     def create_reverse(self):
+        replay_from_start = self.state.get('workflow_version') == WORKFLOW_VERSION
         if not self.state.get('reverse_start_ts'):
-            self.state['reverse_start_ts'] = str(self.backend.tso('target'))
+            if replay_from_start and not self.state.get('initial_target_ts'):
+                raise CutoverError('批次缺少开跑时记录的目标端 TSO')
+            self.state['reverse_start_ts'] = (self.state['initial_target_ts'] if replay_from_start
+                                              else str(self.backend.tso('target')))
             self.event('target_reverse_start', tso=self.state['reverse_start_ts'])
         boundary = int(self.state['reverse_start_ts'])
-        console('[位点] 目标端反向起点 reverse_start_ts=%s' % boundary, 'ok')
+        self.print_tso(TSO_LABELS['reverse_start_ts'], 'target', boundary)
         source = self.config['source']
         uri = 'mysql://%s:%s@%s:%s/' % (urllib.parse.quote(source['user'], safe=''),
               urllib.parse.quote(source['password'], safe=''), source['host'], source['port'])
+        if replay_from_start:
+            uri += '?safe-mode=true'
         for link in self.state['links']:
             feed_id = link['reverse_id']
             if feed_id in self.state['reverse_attempted']:
@@ -1256,6 +1581,8 @@ class Cutover(object):
                 if detail is None:
                     raise CutoverError('反向任务 %s 已提交创建但未查到，结果不确定；不重复提交' % feed_id)
                 self.verify_reverse_identity(link, detail)
+                if replay_from_start and (detail.get('error') or detail.get('state') != 'normal'):
+                    raise CutoverError('已提交的反向任务尚未进入 normal：' + feed_id)
                 link.update(reverse_created=True, reverse_visible=True)
                 self.event('reverse_create_reconciled', feed_id=feed_id, start_ts=str(boundary))
                 continue
@@ -1268,7 +1595,7 @@ class Cutover(object):
             self.state['reverse_attempted'].append(link['reverse_id'])
             self.save()
             creation_started = time.monotonic()
-            console('[任务] 创建反向链路 %s；起点 TSO=%s' % (link['reverse_id'], boundary))
+            console('[任务] 创建反向链路 ' + feed_id)
             self.backend.api('reverse', 'changefeeds', 'POST', body)
             link['reverse_created'] = True
             duration = round(time.monotonic() - creation_started, 6)
@@ -1285,24 +1612,31 @@ class Cutover(object):
                 if remaining <= 0:
                     return False
                 detail = self.backend.feed('reverse', link['reverse_id'], missing_ok=True, timeout=remaining)
+                if detail is not None and replay_from_start:
+                    self.verify_reverse_identity(link, detail)
+                    if detail.get('error') or detail.get('state') in ('error', 'failed', 'finished', 'stopped'):
+                        raise CutoverError('反向任务创建后状态异常：' + link['reverse_id'])
+                    if detail.get('state') != 'normal':
+                        return False
                 return detail is not None and time.monotonic() <= visibility_deadline
             self.wait('反向任务 %s 可见' % link['reverse_id'], visible, visibility_timeout,
                       interval=self.options.get('syncpoint_poll_interval', 1.0))
             link['reverse_visible'] = True
             self.event('reverse_visible', feed_id=link['reverse_id'],
                        duration_seconds=round(time.monotonic() - visibility_started, 6))
+        if replay_from_start:
+            console('[通过] 反向任务已进入 normal，放流后核对追平时间', 'ok')
+            return
         if not self.state.get('reverse_ready_ts'):
             self.state['reverse_ready_ts'] = str(self.backend.tso('target'))
             self.event('target_reverse_ready', tso=self.state['reverse_ready_ts'])
         ready_ts = int(self.state['reverse_ready_ts'])
-        console('[位点] 目标端反向追平要求 reverse_ready_ts=%s' % ready_ts, 'ok')
-        console('[检查] 反向任务已可见，开始验证位点。如果空闲链路需写入才能推进，'
-                '可在原目标端为对应任务已覆盖的专用探针表提交一笔事务，再核实原源端是否收到探针记录。')
+        self.print_tso(TSO_LABELS['reverse_ready_ts'], 'target', ready_ts)
+        console('[检查] 反向任务已可见，开始核对 CDC 位点')
         self.wait_feeds('reverse', ready_ts)
         self.event('reverse_syncpoint_skipped', reason='以反向 CDC API 的 checkpoint/resolved 位点作为自动放流判据',
                    required_primary_ts=str(ready_ts))
-        console('[情况] 反向 CDC 位点已通过，跳过 tidb_cdc.syncpoint_v1 表检查；该表依赖 Syncpoint 写入条件，保留为人工核验项。',
-                'warning')
+        console('[通过] 反向 CDC 位点已覆盖，Syncpoint 留待人工核验', 'ok')
 
     def reverse_syncpoint_rows(self, feed_id, timeout=None):
         return self.backend.rows('source',
@@ -1311,8 +1645,14 @@ class Cutover(object):
             (literal(feed_id), literal(self.options['reverse_cluster_id'])), timeout=timeout)
 
     def observe(self, side='target'):
-        deadline = time.monotonic() + self.options['observe_timeout']
+        started = time.monotonic()
+        duration = self.options['observe_timeout']
+        deadline = started + duration
         direction = 'reverse' if side == 'target' else 'forward'
+        label = '目标端' if side == 'target' else '源端'
+        direction_label = '反向' if direction == 'reverse' else '正向'
+        next_report = started
+        previous_delayed = None
         while True:
             samples = {'sessions': self.backend.sessions(side), 'transactions': self.backend.transactions(side)}
             current = self.backend.tso(side)
@@ -1329,19 +1669,21 @@ class Cutover(object):
                            resolved_lag=resolved_lag, over_limit=over_limit)
                 delayed = delayed or over_limit
             self.event('business_observation', side=side, data=samples, business_success='NOT_CONFIGURED')
-            console('[观察] %s 连接数：%s，事务数：%s；业务成功率未接入，待人工确认' %
-                    (side, len(samples['sessions']), len(samples['transactions'])), 'warning')
             current_time = time.monotonic()
-            if not delayed and current_time >= deadline:
-                return
-            if delayed:
-                if current_time >= deadline:
+            finished = current_time >= deadline
+            if finished or current_time >= next_report or delayed != previous_delayed:
+                console('[观察] %.0f/%.0f 秒  |  %s连接 %d  |  事务 %d  |  %s CDC %s' % (
+                    min(duration, current_time - started), duration, label, len(samples['sessions']),
+                    len(samples['transactions']), direction_label,
+                    '延迟超过 %g 秒' % self.options['max_lag'] if delayed else '延迟达标'),
+                    'warning' if delayed else 'ok')
+                next_report = current_time + OBSERVATION_REPORT_INTERVAL
+                previous_delayed = delayed
+            if finished:
+                if delayed:
                     raise CutoverError('恢复检查：同步延迟超限')
-                console('[等待] %s CDC 同步延迟超过 %s 秒，等待恢复；剩余 %.2f 秒' %
-                        (side, self.options['max_lag'], deadline - current_time), 'warning')
-            else:
-                if current_time >= deadline:
-                    return
+                console('[业务验收] 请从业务探针确认放流后的成功写入和查询', 'warning')
+                return
             time.sleep(min(self.options['poll_interval'], max(0, deadline - time.monotonic())))
 
     def verify_account_snapshot(self, side, fenced=False, partial=False):
@@ -1393,6 +1735,10 @@ class Cutover(object):
         released = TARGET_RELEASE_STEP in steps
         if self.state['target_may_have_writes'] and not released:
             raise CutoverError('目标端放流中断，目标可能已写入；不能自动续跑，请核实 R2 条件')
+        if released:
+            self.check_probe_state('second')
+        elif SOURCE_DRAIN_STEP in steps:
+            self.check_probe_state('paused')
         self.verify_topology()
         self.verify_account_snapshot('source', fenced=SOURCE_FENCE_STEP in steps,
                                      partial=SOURCE_FENCE_STEP not in steps)
@@ -1417,6 +1763,8 @@ class Cutover(object):
                 self.verify_reverse_identity(link, reverse)
                 if reverse.get('error') or reverse.get('state') in ('failed', 'error', 'stopped', 'finished'):
                     raise CutoverError('反向任务异常，不能续跑：' + reverse_id)
+                if REVERSE_CREATE_STEP in steps and reverse.get('state') != 'normal':
+                    raise CutoverError('反向任务未处于 normal：' + reverse_id)
                 if REVERSE_READY_STEP in steps:
                     ready = self.state['reverse_ready_ts']
                     if not caught_up(reverse, ready):
@@ -1429,44 +1777,114 @@ class Cutover(object):
     def execute(self, resume=False):
         if resume:
             self.verify_resume()
+            completed = self.state['steps']
+            if completed:
+                console('[续跑] 已完成 %d 步  |  最近完成  %s' % (len(completed), completed[-1]), 'ok')
         else:
-            self.state['workflow_version'] = 1
+            self.state.setdefault('workflow_version', WORKFLOW_VERSION)
             self.event('cutover_started')
+        replay_from_start = self.state.get('workflow_version') == WORKFLOW_VERSION
+        if replay_from_start and not all(self.state.get(key) for key in ('initial_source_ts', 'initial_target_ts')):
+            if self.has_mutation_intent() or SOURCE_DRAIN_STEP in self.state['steps']:
+                raise CutoverError('原批次缺少开跑 TSO，需人工核实')
+            initial = {side: positive_tso(self.backend.tso(side)) for side in ('source', 'target')}
+            if not all(initial.values()):
+                raise CutoverError('无法获取两端开跑 TSO')
+            for side, value in initial.items():
+                key = 'initial_' + side + '_ts'
+                self.state[key] = str(value)
+            self.event('initial_cutover_tso', source_tso=self.state['initial_source_ts'],
+                       target_tso=self.state['initial_target_ts'])
+            for side, value in initial.items():
+                self.print_tso(TSO_LABELS['initial_' + side + '_ts'], side, value)
 
         def advance(name, action, update_status=True):
             if name in self.state['steps']:
-                console('[续跑] 已完成：' + name, 'ok')
                 return
             self.step(name, action, update_status=update_status)
 
+        def drain():
+            sides = ('source',) if replay_from_start else ('source', 'target')
+            plans = {side: estimate_session_kill(self.session_groups(side)) for side in sides}
+            self.check_kill_budget(plans, 'before_drain')
+            self.event('source_drain_started')
+            self.tgw('TGW摘流脚本：源端调0，目标端保持0', ('source', 'target'), ('first', 'paused'))
+
         advance(PREFLIGHT_STEP, self.preflight, update_status=False)
         advance('生成并核对目标端自增 ID 刷新清单', self.plan_auto_increment)
-        advance('源端摘流', lambda: self.tgw('TGW摘流脚本：源端调0，目标端保持0', ('source', 'target')))
+        advance(SOURCE_DRAIN_STEP, drain)
         advance('源端立即清理会话', lambda: self.kill_sessions('source'))
-        advance(SOURCE_FENCE_STEP, lambda: (self.restrict('source'), self.kill_sessions('source')))
+        if not replay_from_start:
+            advance(SOURCE_FENCE_STEP, lambda: (self.restrict('source'), self.kill_sessions('source')))
         def record_source_stop():
+            self.check_probe_state('paused')
             if not self.state.get('source_stop_ts'):
                 self.state['source_stop_ts'] = str(self.backend.tso('source'))
             self.event('source_stop_boundary', tso=self.state['source_stop_ts'])
-            console('[位点] 源端停写 source_stop_ts=%s' % self.state['source_stop_ts'], 'ok')
+            self.print_tso(TSO_LABELS['source_stop_ts'], 'source', self.state['source_stop_ts'])
         advance('记录源端停写位点', record_source_stop)
         advance(FORWARD_READY_STEP, lambda: self.wait_feeds('forward', int(self.state['source_stop_ts'])))
         advance(FORWARD_STOP_STEP, lambda: self.pause('forward', [l['forward_id'] for l in self.state['links']]))
-        advance(REVERSE_READY_STEP, self.create_reverse)
+        advance(REVERSE_CREATE_STEP if replay_from_start else REVERSE_READY_STEP, self.create_reverse)
         # Keep target traffic isolated by TGW while reverse CDC is built. Revoke target writes
         # only after the reverse link is ready, immediately before target release.
-        advance(TARGET_FENCE_STEP, lambda: (self.restrict('target'), self.kill_sessions('target')))
+        def isolate_target():
+            console('[说明] 放流前暂收目标端业务写权限并清理连接，放流步骤复核通过后恢复原授权。')
+            self.restrict('target')
+            self.kill_sessions('target')
+        if not replay_from_start:
+            advance(TARGET_FENCE_STEP, isolate_target)
         def release():
             self.verify_resume(record_resume=False)
-            # Persist conservative write classification BEFORE restoring any target permissions.
+            if replay_from_start and not self.state.get('reverse_ready_ts'):
+                self.state['reverse_ready_ts'] = str(self.backend.tso('target'))
+                self.event('target_reverse_ready', tso=self.state['reverse_ready_ts'])
+            # Persist conservative write classification before exposing the target to traffic.
             self.state['target_may_have_writes'] = True
             self.save()
-            self.restore('target')
-            self.tgw('TGW目标端放流脚本')
+            if not replay_from_start:
+                self.restore('target')
+            self.tgw('TGW目标端放流脚本', probe_transition=('paused', 'second'))
         advance(TARGET_RELEASE_STEP, release)
-        advance('放流后检查', self.observe)
+        self.record_cutover_window()
+        if replay_from_start:
+            advance(SOURCE_FENCE_STEP, self.fence_source_after_release)
+        def observe_after_release():
+            if replay_from_start:
+                self.wait_feeds('reverse', int(self.state['reverse_ready_ts']))
+            self.observe()
+        advance('放流后检查', observe_after_release)
         self.state['status'] = COMPLETED_STATUS
         self.event('completed', final_validation='NOT_EXECUTED')
+
+    def fence_source_after_release(self, *probe_states):
+        self.check_probe_state(*(probe_states or ('second',)))
+        self.restrict('source')
+        self.verify_account_snapshot('source', fenced=True)
+
+    def record_cutover_window(self):
+        events = self.state['events']
+        if any(event['action'] == 'cutover_window' for event in events):
+            return
+        start = next((event['at'] for event in events if event['action'] == 'source_drain_started'), None)
+        if start is None:
+            # Reports for a resumed older batch can use its saved drain step timestamp.
+            start = next((event['at'] for event in events if event['action'] == 'step_started'
+                          and event.get('step') == SOURCE_DRAIN_STEP), None)
+        end = next((event['at'] for event in reversed(events) if event['action'] == 'step_completed'
+                    and event.get('step') == TARGET_RELEASE_STEP), None)
+        if start is None or end is None:
+            return
+        timestamp_format = '%Y-%m-%d %H:%M:%S.%f'
+        duration = (datetime.datetime.strptime(end, timestamp_format) -
+                    datetime.datetime.strptime(start, timestamp_format)).total_seconds()
+        if duration < 0:
+            console('[停写窗口] 本机时间出现回拨，请核对日志时间戳', 'warning')
+            return
+        window = {'duration_seconds': duration, 'target_seconds': CUTOVER_WINDOW_TARGET,
+                  'over_target': duration > CUTOVER_WINDOW_TARGET, 'drain_at': start, 'release_at': end}
+        self.event('cutover_window', **window)
+        console('[停写窗口] ' + cutover_window_summary(window), 'warning' if window['over_target'] else 'ok')
 
     def rollback_r1(self):
         if self.state.get('target_may_have_writes'):
@@ -1476,12 +1894,17 @@ class Cutover(object):
         self.step('R1 保持目标隔离', lambda: (self.restrict('target'), self.kill_sessions('target')))
         def stop_reverse():
             ids = []
+            replayed = self.state.get('workflow_version') == WORKFLOW_VERSION
             for link in self.state['links']:
                 feed_id = link['reverse_id']
                 if feed_id in self.state['reverse_attempted']:
                     detail = self.backend.feed('reverse', feed_id, missing_ok=True)
+                    if replayed and detail is None:
+                        raise CutoverError('反向任务的回放结果无法核实，暂不能恢复源端写入：' + feed_id)
                     if detail is not None:
                         self.verify_reverse_identity(link, detail)
+                        if replayed:
+                            self.wait_r1_replay(link)
                         ids.append(feed_id)
             self.pause('reverse', ids)
         self.step('R1 暂停已创建反向任务', stop_reverse)
@@ -1496,28 +1919,58 @@ class Cutover(object):
                           self.options['catchup_timeout'])
         self.step('R1 恢复本次暂停的正向任务', resume_forward)
         self.step('R1 恢复源端原权限', lambda: self.restore('source'))
-        self.step('R1 恢复源端流量', lambda: self.tgw('TGW恢复源端权重脚本'))
+        self.step('R1 恢复源端流量', lambda: self.tgw('TGW恢复源端权重脚本',
+                                                      probe_transition=('paused', 'first')))
         self.step('R1 源端连接及同步检查', lambda: self.observe('source'))
         self.state['status'] = 'R1_MOCK_TGW_BUSINESS_UNCONFIRMED'
         self.event('rollback_r1_completed')
 
+    def wait_r1_replay(self, link):
+        if not self.state.get('r1_replay_boundary'):
+            self.state['r1_replay_boundary'] = str(self.backend.tso('target'))
+            self.event('r1_replay_boundary', tso=self.state['r1_replay_boundary'])
+        boundary = self.state['r1_replay_boundary']
+        feed_id = link['reverse_id']
+
+        def ready():
+            detail = self.backend.feed('reverse', feed_id)
+            self.verify_reverse_identity(link, detail)
+            if detail.get('error') or detail.get('state') not in ('normal', 'stopped'):
+                raise CutoverError('反向任务状态异常，暂不能恢复源端写入：' + feed_id)
+            covered = covers_boundary(detail, boundary)
+            if detail.get('state') == 'stopped' and not covered:
+                raise CutoverError('反向任务已暂停且尚未覆盖回放边界：' + feed_id)
+            return covered
+
+        self.wait('R1 核对反向回放追平 ' + feed_id, ready, self.options['catchup_timeout'])
+
+    def source_fence_pending(self):
+        return (self.state.get('workflow_version') == WORKFLOW_VERSION and
+                SOURCE_FENCE_STEP not in self.state.get('steps', []))
+
     def rollback_r2(self):
         if not self.state.get('target_may_have_writes'):
             raise CutoverError('当前未进入目标放流阶段，请选择 R1')
-        self.step('R2 核实链路、隔离状态和清理范围', self.verify_r2_eligibility)
+        self.step('R2 核实链路、隔离状态和清理范围', lambda: self.verify_r2_eligibility(allow_pending_fence=True))
         self.start_recovery('R2')
+        if self.source_fence_pending():
+            self.step(SOURCE_FENCE_STEP, lambda: self.fence_source_after_release('second', 'paused'))
         if not self.state.get('target_stop_ts'):
-            self.step('R2 目标端摘流', lambda: self.tgw('TGW目标端调0脚本', ('target',)))
+            self.step('R2 目标端摘流', lambda: self.tgw('TGW目标端调0脚本', ('target',), ('second', 'paused')))
             self.step('R2 目标端回收写权限', lambda: self.restrict('target'))
             self.step('R2 目标端立即清理会话', lambda: self.kill_sessions('target'))
         def record_target_stop():
+            if self.state.get('r2_cleanup_completed'):
+                self.check_probe_state('paused', 'first')
+            else:
+                self.check_probe_state('paused')
             if self.state.get('target_stop_ts'):
                 self.event('target_stop_boundary_reused', tso=self.state['target_stop_ts'])
-                console('[位点] 复用目标端停写 target_stop_ts=%s' % self.state['target_stop_ts'], 'ok')
+                self.print_tso('复用' + TSO_LABELS['target_stop_ts'], 'target', self.state['target_stop_ts'])
                 return
             self.state['target_stop_ts'] = str(self.backend.tso('target'))
             self.event('target_stop_boundary', tso=self.state['target_stop_ts'])
-            console('[位点] 目标端停写 target_stop_ts=%s' % self.state['target_stop_ts'], 'ok')
+            self.print_tso(TSO_LABELS['target_stop_ts'], 'target', self.state['target_stop_ts'])
         self.step('R2 记录目标端停写位点', record_target_stop)
         if not self.state.get('r2_cleanup_completed'):
             def verify_caught_up():
@@ -1534,7 +1987,8 @@ class Cutover(object):
             self.verify_r2_eligibility()
             self.restore('source')
         self.step('R2 恢复源端原权限', restore_source)
-        self.step('R2 恢复源端流量', lambda: self.tgw('TGW恢复源端权重脚本'))
+        self.step('R2 恢复源端流量', lambda: self.tgw('TGW恢复源端权重脚本',
+                                                      probe_transition=('paused', 'first')))
         self.event('r2_connections', sessions=self.backend.sessions('source'), transactions=self.backend.transactions('source'))
         self.state['status'] = 'R2_MOCK_TGW_BUSINESS_UNCONFIRMED'
         self.event('rollback_r2_completed', reverse_tasks='removed', source_tidb_cdc='dropped',
@@ -1563,10 +2017,10 @@ class Cutover(object):
             return None, '未发现数据库或 CDC 修改意图；无需自动回退。'
         if not self.state.get('target_may_have_writes'):
             if self.state.get('topology') and self.state.get('links'):
-                return 'R1', '目标尚未恢复写权限，可进入 R1 核实。'
+                return 'R1', '目标尚未放流，可进入 R1 核实。'
             return None, '前置快照不完整，需人工核实现场。'
         try:
-            self.verify_r2_eligibility()
+            self.verify_r2_eligibility(allow_pending_fence=True)
         except Exception as exc:
             return None, '禁止 R1；当前无法进入 R2：%s。请保留现场。' % failure_reason(exc)
         return 'R2', '禁止 R1；R2 前置核实通过，仍需完成目标停写、反向追平和清理确认。'
@@ -1630,7 +2084,7 @@ class Cutover(object):
             self.event('r2_cleanup_scope_checked', reverse_ids=ids, namespace=namespace,
                        source_tables=[row[0] for row in tables])
 
-    def verify_r2_eligibility(self):
+    def verify_r2_eligibility(self, allow_pending_fence=False):
         self.verify_topology()
         if not self.state.get('reverse_start_ts'):
             raise CutoverError('缺少反向链路起点，禁止 R2')
@@ -1640,7 +2094,9 @@ class Cutover(object):
         else:
             self.verify_account_snapshot('target', partial=True)
         cleanup_done = self.state.get('r2_cleanup_completed', False)
-        self.verify_account_snapshot('source', fenced=not cleanup_done, partial=cleanup_done)
+        pending_fence = allow_pending_fence and self.source_fence_pending() and not boundary
+        self.verify_account_snapshot('source', fenced=not cleanup_done and not pending_fence,
+                                     partial=cleanup_done or pending_fence)
         self.check_r2_cleanup_scope(require_stopped=False)
         for link in self.state['links']:
             feed_id = link['reverse_id']
@@ -1727,12 +2183,17 @@ def run_command(config, args):
                         'R1_MOCK_TGW_BUSINESS_UNCONFIRMED', 'R2_MOCK_TGW_BUSINESS_UNCONFIRMED'):
                     raise ConfigError('存在已修改权限的切换批次，请先查看并处理该批次：' + state_path)
         runner = Cutover(config, options, run_dir)
-        if args.command == 'cutover-resume' and (runner.state.get('workflow_version') != 1 or
+        if args.command == 'cutover-resume' and (runner.state.get('workflow_version') not in (1, WORKFLOW_VERSION) or
                 runner.state.get('recovery_path') or runner.state['status'] == COMPLETED_STATUS):
             raise ConfigError('该批次不支持继续正向切换：可能为旧批次、已经回退或已经完成')
         if args.command == 'cutover-rollback' and runner.state['status'] in (
                 'R1_MOCK_TGW_BUSINESS_UNCONFIRMED', 'R2_MOCK_TGW_BUSINESS_UNCONFIRMED'):
             raise ConfigError('该批次已回退完成')
+        action = {'cutover-resume': '续跑', 'cutover-rollback': '回退'}.get(args.command, '执行')
+        if not getattr(args, 'execute', False):
+            action = '只读检查'
+        section('TiDB 切换  ·  ' + action)
+        console('批次  ' + os.path.basename(runner.run_dir))
         try:
             if not getattr(args, 'execute', False):
                 runner.step(PREFLIGHT_STEP, runner.preflight, update_status=False, require_confirmation=False)
@@ -1747,8 +2208,11 @@ def run_command(config, args):
                 (runner.rollback_r1 if choice == 'R1' else runner.rollback_r2)()
             else:
                 runner.execute(resume=args.command == 'cutover-resume')
-            console('结果：%s\n状态文件：%s' % (runner.state['status'], runner.path),
+            section('批次结果')
+            status = runner.state['status']
+            console('结果      ' + STATUS_LABELS.get(status, status),
                     'warning' if getattr(args, 'execute', False) else 'ok')
+            console('状态码    %s\n状态文件  %s' % (status, runner.path))
             runner.publish_report()
             return 0
         except (Exception, KeyboardInterrupt) as exc:
@@ -1756,21 +2220,25 @@ def run_command(config, args):
             # Avoid SQL/API exception text containing credentials or business SQL.
             reason = failure_reason(exc)
             runner.event('failed', reason=reason)
-            console('执行中止：%s\n状态文件：%s' % (reason, runner.path), 'error', stream=sys.stderr)
+            section('执行中止', 'error', stream=sys.stderr)
+            console('原因      ' + reason, 'error', stream=sys.stderr)
+            console('状态文件  ' + runner.path, stream=sys.stderr)
             candidate = None
             if getattr(args, 'execute', False):
                 candidate, guidance = runner.recovery_advice()
                 runner.event('recovery_assessed', candidate=candidate, guidance=guidance)
                 console('[警告] 当前未自动恢复权限或流量。' + guidance, 'warning', stream=sys.stderr)
-                if runner.state.get('target_may_have_writes'):
+                can_resume_released = (runner.state.get('workflow_version') == WORKFLOW_VERSION and
+                                       TARGET_RELEASE_STEP in runner.state['steps'] and not runner.state.get('recovery_path'))
+                if runner.state.get('target_may_have_writes') and not can_resume_released:
                     console('[断点] 当前目标可能已经写入，请先完成 R2，不能直接续跑。',
                             'warning', stream=sys.stderr)
                 else:
-                    console('[断点] 手工处理后继续未完成步骤：' +
+                    console('[续跑命令]\n  ' +
                             command_line('cutover-resume', args.config, runner.run_dir),
                             'warning', stream=sys.stderr)
                 if candidate:
-                    console('[修复] 如选择%s核实回退：%s' %
+                    console('[%s 回退命令]\n  %s' %
                             (candidate, command_line('cutover-rollback', args.config,
                                                      runner.run_dir, ('--rollback', candidate))),
                             'warning', stream=sys.stderr)
@@ -1781,7 +2249,7 @@ def run_command(config, args):
             if candidate and sys.stdin.isatty() and args.command != 'cutover-rollback':
                 while True:
                     try:
-                        choice = input('输入 %s 开始核实回退，直接回车保留现场并支持后续断点续跑：' % candidate).strip().upper()
+                        choice = input('  输入 %s 核实回退，或直接回车保留现场：' % candidate).strip().upper()
                     except (EOFError, KeyboardInterrupt):
                         choice = ''
                     if not choice:

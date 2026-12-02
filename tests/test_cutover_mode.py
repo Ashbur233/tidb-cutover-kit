@@ -7,10 +7,162 @@ import urllib.error
 from unittest import mock
 
 from tidb_cutover import cutover_mode as cm
+from tidb_cutover import traffic_workload as traffic
 from tidb_cutover.small_mode import CommandError
 
 
 class CutoverTests(unittest.TestCase):
+    def test_new_cutover_uses_initial_target_tso_and_fences_source_after_release(self):
+        engine, backend = self.make_engine(legacy=False)
+        path = os.path.join(engine.run_dir, 'traffic_endpoint.json')
+        engine.options['traffic_state_file'] = path
+        traffic.write_endpoint_state(path, 'first')
+        positions = {'source': iter([80, 100]), 'target': iter([900, 950, 1000, 1000, 1000, 1000])}
+        original_feed = backend.feed
+
+        def active():
+            return traffic.read_endpoint_state(path)['active']
+
+        def feed(direction, feed_id, **kwargs):
+            detail = original_feed(direction, feed_id, **kwargs)
+            if direction == 'reverse' and detail and active() != 'second':
+                detail.update(checkpoint_ts=900, resolved_ts=900)
+            return detail
+
+        restrict = engine.restrict
+
+        def restrict_after_release(side):
+            self.assertEqual(side, 'source')
+            self.assertEqual(active(), 'second')
+            restrict(side)
+
+        def wait_feeds(direction, boundary):
+            if direction == 'reverse':
+                self.assertEqual(active(), 'second')
+                self.assertTrue(backend.readonly['source'])
+            else:
+                self.assertEqual(active(), 'paused')
+
+        with mock.patch.object(backend, 'tso', side_effect=lambda side: next(positions[side])), \
+             mock.patch.object(backend, 'feed', side_effect=feed), \
+             mock.patch.object(engine, 'restrict', side_effect=restrict_after_release) as fence, \
+             mock.patch.object(engine, 'wait_feeds', side_effect=wait_feeds) as catchup, \
+             mock.patch.object(engine, 'observe'):
+            engine.execute()
+        fence.assert_called_once_with('source')
+        self.assertFalse(backend.readonly['target'])
+        self.assertEqual(engine.state['initial_source_ts'], '80')
+        self.assertEqual(engine.state['source_stop_ts'], '100')
+        self.assertEqual([body['start_ts'] for body in backend.created], [900, 900])
+        self.assertTrue(all(body['sink_uri'].endswith('?safe-mode=true') for body in backend.created))
+        self.assertEqual(catchup.call_args_list, [mock.call('forward', 100), mock.call('reverse', 950)])
+        self.assertNotIn(cm.TARGET_FENCE_STEP, engine.state['steps'])
+        self.assertLess(engine.state['steps'].index(cm.TARGET_RELEASE_STEP),
+                        engine.state['steps'].index(cm.SOURCE_FENCE_STEP))
+
+    def test_new_cutover_resumes_after_release_without_recreating_reverse_tasks(self):
+        engine, backend = self.make_engine(legacy=False)
+        with mock.patch.object(engine, 'fence_source_after_release', side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            engine.execute()
+        self.assertIn(cm.TARGET_RELEASE_STEP, engine.state['steps'])
+        self.assertNotIn(cm.SOURCE_FENCE_STEP, engine.state['steps'])
+        resumed = cm.Cutover(engine.config, engine.options, engine.run_dir, backend)
+        resumed.execute(resume=True)
+        self.assertEqual(resumed.state['status'], cm.COMPLETED_STATUS)
+        self.assertEqual(len(backend.created), 2)
+        self.assertTrue(backend.readonly['source'])
+        self.assertFalse(backend.readonly['target'])
+
+    def test_new_r2_completes_pending_source_fence_before_stopping_target(self):
+        engine, backend = self.make_engine(legacy=False)
+        with mock.patch.object(engine, 'fence_source_after_release', side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            engine.execute()
+        self.assertFalse(backend.readonly['source'])
+        self.assertEqual(engine.recovery_advice()[0], 'R2')
+        engine.rollback_r2()
+        self.assertLess(engine.state['steps'].index(cm.SOURCE_FENCE_STEP),
+                        engine.state['steps'].index('R2 记录目标端停写位点'))
+        self.assertEqual(engine.state['status'], 'R2_MOCK_TGW_BUSINESS_UNCONFIRMED')
+        self.assertFalse(backend.readonly['source'])
+
+    def test_new_r1_keeps_source_paused_until_reverse_replay_covers_target(self):
+        engine, backend = self.make_engine(legacy=False)
+        path = os.path.join(engine.run_dir, 'traffic_endpoint.json')
+        engine.options['traffic_state_file'] = path
+        traffic.write_endpoint_state(path, 'first')
+        with mock.patch.object(engine, 'verify_resume', side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            engine.execute()
+        original = backend.feed
+
+        def lagging(direction, feed_id, **kwargs):
+            detail = original(direction, feed_id, **kwargs)
+            if direction == 'reverse' and detail:
+                detail.update(checkpoint_ts=899, resolved_ts=899)
+            return detail
+
+        with mock.patch.object(backend, 'feed', side_effect=lagging), \
+             self.assertRaisesRegex(cm.CutoverError, '核对反向回放追平.+超时'):
+            engine.rollback_r1()
+        self.assertEqual(traffic.read_endpoint_state(path)['active'], 'paused')
+        self.assertEqual(backend.states['f1'], 'stopped')
+
+    def test_feed_progress_uses_tidb_parse_tso_and_chinese_labels(self):
+        values = (470841228916162568, 470841228942377040, 470841229139247119)
+        engine, _ = self.make_engine()
+        engine.state['links'] = [{'forward_id': 'test1-task', 'forward_progress': {
+            'checkpoint_ts': values[0], 'resolved_ts': values[1], 'state': 'normal', 'has_error': False}}]
+        engine.backend = cm.Backend(engine.config, engine.options)
+        output = io.StringIO()
+        dates = ['2026-12-01 17:19:08.490000', '2026-12-01 17:19:08.590000', '2026-12-01 17:19:09.341000']
+        with mock.patch.object(engine.backend, 'rows', return_value=[dates]) as rows, mock.patch('sys.stdout', output):
+            engine.report_feed_progress('forward', values[2])
+        self.assertEqual(rows.call_args[0][0], 'source')
+        self.assertIn('TIDB_PARSE_TSO(470841228942377040)', rows.call_args[0][1])
+        self.assertIn('CDC 推进时间    2026-12-01 17:19:08.590 UTC+08:00', output.getvalue())
+        self.assertIn('要求覆盖时间    2026-12-01 17:19:09.341 UTC+08:00', output.getvalue())
+        self.assertEqual(cm.format_tso_time(values[1]), '2026-12-01 17:19:08.590 UTC+08:00')
+
+    def test_probe_stays_paused_during_cleanup_and_switches_after_permissions_are_restored(self):
+        engine, _ = self.make_engine()
+        state_path = os.path.join(engine.run_dir, 'traffic_endpoint.json')
+        engine.options['traffic_state_file'] = state_path
+        traffic.write_endpoint_state(state_path, 'first')
+        restore = engine.restore
+        kill_sessions = engine.kill_sessions
+
+        def read_active():
+            return traffic.read_endpoint_state(state_path)['active']
+
+        def restore_while_paused(side):
+            self.assertEqual(read_active(), 'paused')
+            restore(side)
+
+        def kill_while_paused(side):
+            self.assertEqual(read_active(), 'paused')
+            kill_sessions(side)
+
+        with mock.patch.object(engine, 'kill_sessions', side_effect=kill_while_paused), \
+             mock.patch.object(engine, 'restore', side_effect=restore_while_paused):
+            engine.execute()
+            self.assertEqual(read_active(), 'second')
+            engine.rollback_r2()
+            self.assertEqual(read_active(), 'first')
+
+    def test_probe_state_is_checked_before_any_cutover_work(self):
+        engine, backend = self.make_engine()
+        state_path = os.path.join(engine.run_dir, 'traffic_endpoint.json')
+        engine.options['traffic_state_file'] = state_path
+        with self.assertRaisesRegex(cm.CutoverError, '状态文件不存在'):
+            cm.Cutover.preflight(engine)
+        traffic.write_endpoint_state(state_path, 'second')
+        with self.assertRaisesRegex(cm.CutoverError, '期望 first'):
+            cm.Cutover.preflight(engine)
+        self.assertEqual(backend.actions, [])
+        self.assertEqual(traffic.read_endpoint_state(state_path)['active'], 'second')
+
     def test_confirmation_typo_reprompts_without_failing_step(self):
         engine, _ = self.make_engine()
         engine.options['execution_mode'] = 'interactive'
@@ -56,7 +208,12 @@ class CutoverTests(unittest.TestCase):
             engine.execute()
         self.assertEqual([body['changefeed_id'] for body in backend.created], ['reverse-r1'])
         resumed = cm.Cutover(engine.config, engine.options, engine.run_dir, backend)
-        resumed.execute(resume=True)
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output):
+            resumed.execute(resume=True)
+        self.assertEqual(output.getvalue().count('[续跑]'), 1)
+        self.assertIn('[续跑] 已完成 8 步', output.getvalue())
+        self.assertIn('09  创建并验证全部反向链路', output.getvalue())
         self.assertEqual(resumed.state['status'], cm.COMPLETED_STATUS)
         self.assertEqual([body['changefeed_id'] for body in backend.created], ['reverse-r1', 'reverse-r2'])
         self.assertEqual({body['start_ts'] for body in backend.created}, {900})
@@ -138,23 +295,55 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(backend.actions.count('remove reverse-r1'), 1)
         self.assertIn('restore-source', backend.actions)
 
-    def test_immediate_kill_displays_actual_business_connection_before_sending_sql(self):
+    def test_immediate_kill_includes_protected_sleep_connections_and_reports_each_instance(self):
         engine, backend = self.make_engine()
         engine.preflight()
-        session = {'instance': 'tidb:4000', 'id': '14', 'user': 'app', 'host': 'client:123',
-                   'command': 'Query', 'seconds': '3', 'txn': '456'}
+        active = {'instance': 'tidb:4000', 'id': '14', 'user': 'app', 'host': 'client:123',
+                  'command': 'Query', 'seconds': '3', 'txn': '456'}
+        idle = dict(active, id='15', instance='tidb-other:4001', command='Sleep', seconds='20', txn=None)
+        protected = dict(idle, id='16', user='control')
+        sessions = [active, idle, protected]
+        backend.kill_sessions_concurrent = cm.Backend(engine.config, engine.options).kill_sessions_concurrent
         output = io.StringIO()
 
-        def kill(side, sql):
+        def kill(config, connection, sql):
             self.assertIn('ID="14"', output.getvalue())
+            self.assertIn('ID="15"', output.getvalue())
+            self.assertIn('ID="16"', output.getvalue())
             self.assertIn('来源="client:123"', output.getvalue())
-            self.assertEqual((side, sql), ('source', 'KILL TIDB CONNECTION 14'))
+            self.assertIn('待清理连接=3（活跃=1，Sleep=2），待清理事务=2',
+                          output.getvalue())
 
         with mock.patch('sys.stdout', output), \
-             mock.patch.object(backend, 'sessions', side_effect=[[], [session]]), \
-             mock.patch.object(backend, 'sql', side_effect=kill) as execute:
+             mock.patch.object(backend, 'sessions', return_value=sessions), \
+             mock.patch.object(backend, 'transactions', return_value=[['app', '14'], ['control', '16']]), \
+             mock.patch('tidb_cutover.cutover_mode._run_mysql', side_effect=kill) as execute:
             engine.kill_sessions('source', verify=False)
-        execute.assert_called_once()
+        self.assertEqual({(args[1]['host'], args[1]['port'], args[2]) for args, _ in execute.call_args_list}, {
+            ('tidb', 4000, 'KILL TIDB CONNECTION 14'),
+            ('tidb-other', 4001, 'KILL TIDB CONNECTION 15'),
+            ('tidb-other', 4001, 'KILL TIDB CONNECTION 16'),
+        })
+        self.assertIn('终止 3', output.getvalue())
+        report_facts = list(cm.report_step_facts(engine.state['events']))
+        for instance, killed in (('tidb:4000', 1), ('tidb-other:4001', 2)):
+            text = '节点=%s，待清理=%d，终止=%d，执行前退出=0，用时 ' % (instance, killed, killed)
+            self.assertIn(text, output.getvalue())
+            self.assertTrue(any(text in fact for fact in report_facts))
+
+    def test_preflight_reports_sleep_connections_with_no_active_transactions(self):
+        engine, backend = self.make_engine()
+        idle = {'command': 'Sleep'}
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output), \
+             mock.patch.object(backend, 'sessions', side_effect=[[idle] * 50, []]), \
+             mock.patch.object(backend, 'rows', return_value=[]):
+            engine.sample_active_transactions('source')
+            engine.sample_active_transactions('target')
+        self.assertIn('源端连接总数=50，活跃连接=0，空闲连接（Sleep）=50，活跃事务样本=0', output.getvalue())
+        self.assertIn('目标端连接总数=0，活跃连接=0，空闲连接（Sleep）=0，活跃事务样本=0', output.getvalue())
+        self.assertIn('源端连接统计：连接 50，活跃 0，空闲（Sleep）50',
+                      list(cm.report_step_facts(engine.state['events'])))
 
     def test_session_cleanup_outputs_connection_counts_and_top_transactions(self):
         engine, backend = self.make_engine()
@@ -183,7 +372,7 @@ class CutoverTests(unittest.TestCase):
         session = {'instance': 'tidb:4000', 'id': '14', 'user': 'app', 'host': 'client:123',
                    'command': 'Query', 'seconds': '3', 'txn': '456'}
         persistent = [session]
-        with mock.patch.object(backend, 'sessions', side_effect=[persistent] * 6), \
+        with mock.patch.object(backend, 'sessions', return_value=persistent), \
              mock.patch('tidb_cutover.cutover_mode.time.sleep') as sleep, \
              mock.patch('builtins.print'):
             with self.assertRaisesRegex(cm.CutoverError, '超过 4 轮'):
@@ -191,13 +380,147 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 3)
         self.assertEqual(engine.state['events'][-1]['action'], 'session_kill_exhausted')
 
+    def test_connection_cleanup_verifies_immediately_after_kill(self):
+        engine, backend = self.make_engine()
+        idle = {'instance': 'tidb:4000', 'user': 'control', 'host': 'client:123',
+                'command': 'Sleep', 'seconds': '25', 'txn': ''}
+        sessions = [dict(idle, id=str(number)) for number in range(1, 51)]
+        with mock.patch.object(backend, 'sessions', side_effect=[sessions, sessions, []]), \
+             mock.patch.object(backend, 'sql') as kill, \
+             mock.patch('tidb_cutover.cutover_mode.time.sleep') as sleep:
+            engine.kill_sessions('source')
+        self.assertEqual(kill.call_count, 50)
+        sleep.assert_not_called()
+        recheck = next(event for event in engine.state['events'] if event['action'] == 'session_cleanup_recheck')
+        self.assertEqual((recheck['connections'], recheck['transactions']), (0, 0))
+
+    def test_kill_estimate_uses_slowest_node_and_pre_drain_gate_combines_both_sides(self):
+        balanced = cm.estimate_session_kill({'node-a': [None] * 25, 'node-b': [None] * 25})
+        self.assertEqual((balanced['serial_seconds'], balanced['estimated_seconds'], balanced['speedup']),
+                         (2.5, 1.25, 2.0))
+        self.assertEqual(balanced['rate'], 40.0)
+        skewed = cm.estimate_session_kill({'node-a': [None] * 40, 'node-b': [None] * 10})
+        self.assertEqual(skewed['efficiency'], 0.625)
+        engine, backend = self.make_engine()
+        source = [{'instance': 'source:4000'}] * 300
+        target = [{'instance': 'target:4000'}] * 101
+        with mock.patch.object(backend, 'sessions', side_effect=[source, target]), \
+             mock.patch.object(engine, 'tgw') as tgw, \
+             self.assertRaisesRegex(cm.CutoverError, '20.05 秒，超过 20 秒上限'):
+            engine.execute()
+        tgw.assert_not_called()
+        self.assertEqual(backend.actions, [])
+        estimate = next(event for event in engine.state['events'] if event['action'] == 'session_kill_estimate')
+        self.assertTrue(estimate['over_limit'])
+        self.assertEqual(estimate['phase'], 'before_drain')
+
+    def test_cutover_window_includes_pause_and_reports_over_target(self):
+        engine, _ = self.make_engine()
+        engine.state['events'] = [
+            {'at': '2026-11-30 16:48:53.380000', 'action': 'source_drain_started'},
+            {'at': '2026-11-30 16:50:06.770000', 'action': 'step_completed', 'step': cm.TARGET_RELEASE_STEP},
+        ]
+        engine.record_cutover_window()
+        engine.record_cutover_window()
+        windows = [event for event in engine.state['events'] if event['action'] == 'cutover_window']
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0]['duration_seconds'], 73.39)
+        self.assertTrue(windows[0]['over_target'])
+        self.assertIn('停写窗口：摘流至放流 73.39 秒', cm.format_cutover_report(engine.state, engine.run_dir))
+
+    def test_session_cleanup_only_previews_connections_and_records_the_full_round(self):
+        engine, backend = self.make_engine()
+        engine.preflight()
+        sessions = [{'instance': 'tidb:4000', 'id': str(100 + number), 'user': 'app',
+                     'host': 'client:123', 'command': 'Sleep', 'seconds': '3', 'txn': '0'}
+                    for number in range(12)]
+        output = io.StringIO()
+        with mock.patch.object(backend, 'sessions', return_value=sessions), \
+             mock.patch.object(backend, 'sql') as kill, mock.patch('sys.stdout', output):
+            engine.kill_sessions('source', verify=False)
+        self.assertEqual(kill.call_count, 12)
+        self.assertEqual(output.getvalue().count('ID='), 5)
+        self.assertIn('其余 7 条见本轮完整清单', output.getvalue())
+        round_event = next(event for event in engine.state['events'] if event['action'] == 'session_cleanup_round')
+        self.assertEqual(round_event['sessions'], sessions)
+        self.assertIn('less -S ', output.getvalue())
+        with open(round_event['sessions_file'], encoding='utf-8') as handle:
+            rows = handle.read().splitlines()
+        self.assertEqual(rows[0], 'instance\tid\tuser\thost\tcommand\tseconds\ttxn')
+        self.assertEqual([row.split('\t')[1] for row in rows[1:]], [session['id'] for session in sessions])
+
+    def test_permission_restriction_records_sql_and_counts_verified_grants(self):
+        engine, backend = self.make_engine()
+        engine.preflight()
+        who = "'app'@'%'"
+        info = engine.state['accounts']['source'][who]
+        read_grants = info['plan']['read_grants']
+        original = read_grants + ['GRANT INSERT, UPDATE, DELETE ON `demo`.`traffic_probe` TO ' + who]
+        info['grants'] = original
+
+        def review_sql(side, statement):
+            files = next(event for event in engine.state['events'] if event['action'] == 'permission_restrict_files')
+            with open(files['restrict_sql'], encoding='utf-8') as handle:
+                self.assertIn(statement + ';', handle.read())
+            self.assertIn([side, who], engine.state['modified_accounts'])
+
+        with mock.patch.object(backend, 'grants', side_effect=[original, read_grants]), \
+             mock.patch.object(backend, 'sql', side_effect=review_sql):
+            engine.restrict('source')
+        files = next(event for event in engine.state['events'] if event['action'] == 'permission_restrict_files')
+        with open(files['original_grants_sql'], encoding='utf-8') as handle:
+            self.assertIn('SET DEFAULT ROLE NONE TO ' + who, handle.read())
+        with open(files['restrict_sql'], encoding='utf-8') as handle:
+            self.assertIn('-- VERIFIED', handle.read())
+        summary = engine.state['events'][-1]
+        self.assertEqual(summary['action'], 'permission_restrict_summary')
+        self.assertEqual((summary['accounts'], summary['removed_grants'], summary['revoke_statements']), (1, 3, 3))
+
+    def test_failed_permission_restriction_keeps_original_grants_and_unverified_sql(self):
+        engine, backend = self.make_engine()
+        engine.preflight()
+        who = "'app'@'%'"
+        with mock.patch.object(backend, 'sql', side_effect=CommandError('mysql query failed: ERROR 1142')), \
+             self.assertRaises(CommandError):
+            engine.restrict('source')
+        files = next(event for event in engine.state['events'] if event['action'] == 'permission_restrict_files')
+        with open(files['original_grants_sql'], encoding='utf-8') as handle:
+            self.assertIn('GRANT ALL PRIVILEGES ON `demo`.* TO ' + who, handle.read())
+        with open(files['restrict_sql'], encoding='utf-8') as handle:
+            recorded = handle.read()
+        self.assertIn('REVOKE ALL PRIVILEGES, GRANT OPTION FROM ' + who, recorded)
+        self.assertNotIn('\n-- VERIFIED\n', recorded)
+        self.assertIn(['source', who], engine.state['modified_accounts'])
+
+    def test_observe_displays_summary_without_skipping_samples(self):
+        engine, backend = self.make_engine()
+        engine.preflight()
+        engine.options['observe_timeout'] = 60
+        engine.options['poll_interval'] = 5
+        output = io.StringIO()
+        feed = {'state': 'normal', 'checkpoint_ts': 100, 'resolved_ts': 100}
+        clock = [0.0]
+
+        def advance_clock(seconds):
+            clock[0] += seconds
+
+        with mock.patch.object(backend, 'feed', return_value=feed), mock.patch('sys.stdout', output), \
+             mock.patch('tidb_cutover.cutover_mode.time.monotonic', side_effect=lambda: clock[0]), \
+             mock.patch('tidb_cutover.cutover_mode.time.sleep', side_effect=advance_clock):
+            engine.observe()
+        self.assertEqual(output.getvalue().count('[观察]'), 5)
+        self.assertIn('[观察] 60/60 秒', output.getvalue())
+        self.assertEqual(output.getvalue().count('[业务验收]'), 1)
+        self.assertEqual(sum(event['action'] == 'business_observation' for event in engine.state['events']), 13)
+
     def test_step_reports_start_completion_and_execution_duration(self):
         engine, backend = self.make_engine()
         output = io.StringIO()
         with mock.patch.object(engine, 'confirm'), mock.patch('sys.stdout', output), \
+             mock.patch('tidb_cutover.cutover_mode.shutil.get_terminal_size', return_value=os.terminal_size((72, 24))), \
              mock.patch('tidb_cutover.cutover_mode.time.monotonic', side_effect=[10.0, 12.5]):
             engine.step('测试步骤', lambda: None)
-        self.assertIn('[开始] 测试步骤', output.getvalue())
+        self.assertRegex(output.getvalue(), r'^\n─+ 01  测试步骤 ─+\n  \[开始\]')
         self.assertIn('[完成] 测试步骤', output.getvalue())
         self.assertIn('2.50 秒', output.getvalue())
         self.assertEqual(engine.state['events'][-1]['duration_seconds'], 2.5)
@@ -740,10 +1063,15 @@ class CutoverTests(unittest.TestCase):
     def test_failed_second_reverse_creation_r1_stops_first_and_restores_forward(self):
         engine, backend = self.make_engine()
         backend.fail_second = True
+        state_path = os.path.join(engine.run_dir, 'traffic_endpoint.json')
+        engine.options['traffic_state_file'] = state_path
+        traffic.write_endpoint_state(state_path, 'first')
         with mock.patch('builtins.print'):
             with self.assertRaises(cm.CutoverError):
                 engine.execute()
+            self.assertEqual(traffic.read_endpoint_state(state_path)['active'], 'paused')
             engine.rollback_r1()
+        self.assertEqual(traffic.read_endpoint_state(state_path)['active'], 'first')
         self.assertIn('pause reverse-r1', backend.actions)
         self.assertIn('resume f1', backend.actions)
         self.assertIn('resume f2', backend.actions)
@@ -759,7 +1087,7 @@ class CutoverTests(unittest.TestCase):
             engine.restrict('target')
         self.assertFalse(any('REVOKE \'writer\'' in a for a in backend.actions))
 
-    def make_engine(self):
+    def make_engine(self, legacy=True):
         directory = tempfile.TemporaryDirectory(dir=os.path.dirname(__file__))
         self.addCleanup(directory.cleanup)
         config = {'output_dir': directory.name,
@@ -772,6 +1100,8 @@ class CutoverTests(unittest.TestCase):
                 'reverse_cluster_id': 'default', 'reverse_prefix': 'reverse-'}
         backend = FakeBackend()
         engine = cm.Cutover(config, opts, backend=backend)
+        if legacy:
+            engine.state['workflow_version'] = 1
         def preflight():
             info = {'protected': False, 'user': 'app',
                     'grants': ["GRANT ALL PRIVILEGES ON `demo`.* TO 'app'@'%'"],

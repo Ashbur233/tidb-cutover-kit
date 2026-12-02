@@ -32,6 +32,21 @@ python3 -m tidb_cutover cutover-check --config config.cutover.ini
 | 检查 CDC、对象及账号 | `precheck`、`precheck-report` | [切换前预检查](docs/precheck.md) |
 | 只读检查、切换、续跑及回退 | `cutover-check`、`cutover`、`cutover-resume`、`cutover-rollback` | [切换与回退](docs/cutover.md) |
 | 构造数据、模拟业务流量 | `python3 -m tidb_cutover.lab_mode`、`python3 -m tidb_cutover.traffic_workload` | [隔离演练](docs/lab.md) |
+| 联动验证模式 2 和模式 3 | `precheck`、`cutover-check`、`cutover` | [完整演练步骤](docs/mode2-mode3-test.md) |
+
+## 版本与发版
+
+从 `0.1.0` 开始编号，`0.x` 为开发阶段。查看当前代码中的版本号：
+
+```bash
+python3 -m tidb_cutover --version
+```
+
+- 兼容修复递增补丁号，例如 `0.1.1`。
+- 新功能或开发阶段的兼容性调整递增次版本号，例如 `0.2.0`。命令、配置或批次格式的变化写入发版说明。
+- 命令和配置接口稳定后进入 `1.0.0`，之后不兼容的变更递增主版本号。
+
+发版时更新 `tidb_cutover/__init__.py` 中的 `__version__`，跑完测试后为发版提交添加同号 Git 标签，例如 `v0.1.0`，再基于该标签创建 GitHub Release。后续更改使用新版本和新标签。
 
 ## 本地测试
 

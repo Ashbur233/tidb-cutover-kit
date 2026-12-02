@@ -38,7 +38,7 @@ python3 -m tidb_cutover.lab_mode hold --config config.lab.ini \
 
 ## 持续读写流量和端点切换
 
-`traffic_workload` 使用 `mysql` 客户端循环写入并读回请求 ID。每个请求有幂等标识，单次操作失败时按配置退避重试。复制一份单独的 `config.traffic.ini`，为 `[source]` 和 `[target]` 填写测试流量账号，加入以下配置。确保专用测试表包含在演练所用的 CDC 范围内。
+`traffic_workload` 使用 `mysql` 客户端循环写入并读回请求 ID。每个 worker 复用一条独立长连接，各 worker 并发读写。每个请求有幂等标识，单次操作失败时按配置退避重试。复制一份单独的 `config.traffic.ini`，为 `[source]` 和 `[target]` 填写测试流量账号，加入以下配置。确保专用测试表包含在演练所用的 CDC 范围内。
 
 ```ini
 [traffic]
@@ -64,4 +64,4 @@ python3 -m tidb_cutover.traffic_workload status --config config.traffic.ini
 python3 -m tidb_cutover.traffic_workload switch --config config.traffic.ini --active second
 ```
 
-`switch` 更新测试工具的本地端点状态文件。各线程在后续操作中读取新状态。工具输出写入、查询、重试和失败统计，按 `Ctrl+C` 停止。
+`switch` 更新测试工具的本地端点状态文件。各 worker 随后的操作会关闭旧连接并连到新端点。模式 3 演练可按[测试手册](mode2-mode3-test.md)配置自动联动。手工演练时，可用 `switch --config config.traffic.ini --active paused` 暂停 SQL 和重连，保留现有连接供迁移脚本清理。暂停期间请求持续重试，放流后切到新端点恢复读写。按 `Ctrl+C` 停止探针。
