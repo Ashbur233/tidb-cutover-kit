@@ -52,7 +52,9 @@ class CutoverTests(unittest.TestCase):
         fence.assert_called_once_with('source')
         self.assertFalse(backend.readonly['target'])
         self.assertEqual(engine.state['initial_source_ts'], '80')
+        self.assertEqual(engine.state['initial_target_ts'], '900')
         self.assertEqual(engine.state['source_stop_ts'], '100')
+        self.assertEqual(engine.state['reverse_start_ts'], engine.state['initial_target_ts'])
         self.assertEqual([body['start_ts'] for body in backend.created], [900, 900])
         self.assertTrue(all(body['sink_uri'].endswith('?safe-mode=true') for body in backend.created))
         self.assertEqual(catchup.call_args_list, [mock.call('forward', 100), mock.call('reverse', 950)])
@@ -121,9 +123,29 @@ class CutoverTests(unittest.TestCase):
             engine.report_feed_progress('forward', values[2])
         self.assertEqual(rows.call_args[0][0], 'source')
         self.assertIn('TIDB_PARSE_TSO(470841228942377040)', rows.call_args[0][1])
-        self.assertIn('CDC 推进时间    2026-12-01 17:19:08.590 UTC+08:00', output.getvalue())
-        self.assertIn('要求覆盖时间    2026-12-01 17:19:09.341 UTC+08:00', output.getvalue())
+        self.assertIn('CDC 已同步时间  2026-12-01 17:19:08.490 UTC+08:00（TSO=470841228916162568）',
+                      output.getvalue())
+        self.assertIn('CDC 推进时间    2026-12-01 17:19:08.590 UTC+08:00（TSO=470841228942377040）',
+                      output.getvalue())
+        self.assertIn('要求覆盖时间    2026-12-01 17:19:09.341 UTC+08:00（TSO=470841229139247119）',
+                      output.getvalue())
         self.assertEqual(cm.format_tso_time(values[1]), '2026-12-01 17:19:08.590 UTC+08:00')
+
+    def test_tso_output_keeps_readable_time_and_raw_tso(self):
+        value = 470841228942377040
+        self.assertEqual(
+            cm.format_tso_point(value, {value: '2026-12-01 17:19:08.590000'}),
+            '2026-12-01 17:19:08.590000 UTC+08:00（TSO=470841228942377040）')
+
+    def test_offline_report_distinguishes_same_millisecond_tsos_without_duplicates(self):
+        state = {'events': [], 'links': [{'forward_id': 'f1', 'reverse_id': 'r1',
+                 'reverse_progress': {'checkpoint_ts': '470841228942377040',
+                                      'resolved_ts': '470841228942377041'}}]}
+        report = cm.format_cutover_report(state, '.')
+        self.assertIn('CDC 已同步时间  2026-12-01 17:19:08.590 UTC+08:00（TSO=470841228942377040）', report)
+        self.assertIn('CDC 推进时间    2026-12-01 17:19:08.590 UTC+08:00（TSO=470841228942377041）', report)
+        self.assertEqual(report.count('（TSO='), 2)
+        self.assertEqual(cm.format_tso_point(10**30), '无法解析（TSO=%d）' % 10**30)
 
     def test_probe_stays_paused_during_cleanup_and_switches_after_permissions_are_restored(self):
         engine, _ = self.make_engine()

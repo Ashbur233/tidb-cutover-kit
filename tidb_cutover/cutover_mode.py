@@ -146,15 +146,23 @@ def format_tso_time(value, parsed=None):
     try:
         timestamp = datetime.datetime.fromtimestamp(seconds, TSO_DISPLAY_ZONE)
     except (OverflowError, OSError, ValueError):
-        return '无法解析（TSO=%d）' % tso
+        return '无法解析'
     return '%s.%03d UTC+08:00' % (timestamp.strftime('%Y-%m-%d %H:%M:%S'), milliseconds)
 
 
+def format_tso_point(value, parsed=None):
+    """Render both the operator-friendly time and the original TiDB TSO."""
+    tso = positive_tso(value)
+    if not tso:
+        return format_tso_time(value, parsed)
+    return '%s（TSO=%s）' % (format_tso_time(tso, parsed), tso)
+
+
 def format_cdc_times(checkpoint, resolved, boundary=None, parsed=None):
-    lines = ['CDC 已同步时间  ' + format_tso_time(checkpoint, parsed),
-             'CDC 推进时间    ' + format_tso_time(resolved, parsed)]
+    lines = ['CDC 已同步时间  ' + format_tso_point(checkpoint, parsed),
+             'CDC 推进时间    ' + format_tso_point(resolved, parsed)]
     if boundary is not None:
-        lines.append('要求覆盖时间    ' + format_tso_time(boundary, parsed))
+        lines.append('要求覆盖时间    ' + format_tso_point(boundary, parsed))
     return lines
 
 
@@ -449,7 +457,7 @@ def report_step_facts(events):
                     'POINT_NOT_READY': '记录未达位点'}.get(event.get('status'), '尚未就绪'),
                 event.get('required_primary_ts', '未记录'))
         elif action == 'reverse_syncpoint_skipped':
-            yield '反向 CDC 要求覆盖时间：%s' % format_tso_time(event.get('required_primary_ts'))
+            yield '反向 CDC 要求覆盖时间：%s' % format_tso_point(event.get('required_primary_ts'))
         elif action == 'forward_boundary_check':
             forward_checks.append(event)
     if forward_checks:
@@ -564,8 +572,7 @@ def format_cutover_report(state, run_dir):
             if point:
                 lines.append('    %s CDC 位点' % label)
                 checkpoint, resolved = point.get('checkpoint_ts'), point.get('resolved_ts')
-                for text, tso in zip(format_cdc_times(checkpoint, resolved), (checkpoint, resolved)):
-                    lines.append('      %s（TSO=%s）' % (text, tso or '未取得'))
+                lines.extend('      ' + text for text in format_cdc_times(checkpoint, resolved))
         if link.get('reverse_syncpoint'):
             for label, value in zip(('上游时间', '下游时间'), link['reverse_syncpoint']):
                 lines.append('    反向 Syncpoint %s：%s（TSO=%s）' % (label, format_tso_time(value), value))
@@ -991,9 +998,6 @@ class Cutover(object):
                     (label, len(accounts), sum(info['protected'] for info in accounts.values())), 'ok')
         self.business_users('source')
         self.business_users('target')
-        if self.state.get('workflow_version', WORKFLOW_VERSION) == WORKFLOW_VERSION:
-            console('[说明] 放流后回收原源端写权限。演练期间须确保原源端没有绕过 TGW 的业务写入，且两端不执行业务 DDL。', 'warning')
-        console('[说明] 会话清理覆盖当前端全部已有 SQL 连接（含 Sleep），保护名单用于权限处理。', 'warning')
         topology = {}
         for side in ('source', 'target'):
             nodes = self.backend.rows(side, "SELECT INSTANCE FROM information_schema.CLUSTER_INFO WHERE TYPE = 'pd'")
@@ -1378,7 +1382,8 @@ class Cutover(object):
             return {}
 
     def print_tso(self, label, side, value):
-        console('[位点] %s  %s' % (label, format_tso_time(value, self.tso_display_times(side, [value]))), 'ok')
+        parsed = self.tso_display_times(side, [value])
+        console('[位点] %s  %s' % (label, format_tso_point(value, parsed)), 'ok')
 
     def report_feed_progress(self, direction, boundary):
         feeds = [(link[direction + '_id'], link[direction + '_progress']) for link in self.state['links']

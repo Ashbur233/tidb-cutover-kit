@@ -1,4 +1,6 @@
-# TiDB 模式 2 和模式 3 测试手册
+# 模式 2 和模式 3 三终端演练手册
+
+适用 v0.2.1。Linux ZIP 解压后进入 `tidb-cutover-test/`，用 `python3 -m tidb_cutover --version` 确认版本。本文使用本地探针模拟读写和流量切换。无探针的环境请按[交付检查和切换步骤](cutover.md)操作。
 
 在同一台 Linux 中控机打开三个终端，全部进入仓库根目录。终端 A 跑业务探针，终端 B 跑迁移脚本，终端 C 查看状态并验收。
 
@@ -35,14 +37,37 @@ chmod 600 config.traffic.ini
 vi config.traffic.ini
 ```
 
-## 2. 终端 A 启动源端业务
+## 2. 终端 A 先核对状态，再启动源端业务
+
+```bash
+python3 -m tidb_cutover.traffic_workload status --config config.traffic.ini
+```
+
+下表按模板 `first_side = source`、`second_side = target` 说明。对照输出中的端点地址和 `state_file` 实际路径。状态文件仅指定测试请求发往何处，不能证明探针进程在运行或真实 TGW 已调权。
+
+| 输出 | 如何处理 |
+| --- | --- |
+| `<not initialized>` | 首次使用时预期返回 1。确认两端地址、正向任务和源端可写后初始化。 |
+| `first` | 探针指向源端。已有测试表时按下方日常启动命令运行。 |
+| `paused` | 已摘流，暂不发送新 SQL。查原批次，确认能否续跑或回退。 |
+| `second` | 指向目标端。新切换会报「当前为 second，期望 first」。先核对原批次，不能直接把探针切回源端。 |
+
+### 首次初始化
+
+仅在端点未初始化、已确认源端是当前业务写入端时执行。`--init` 会在当前端建表并继续读写。
 
 ```bash
 python3 -m tidb_cutover.traffic_workload switch --config config.traffic.ini --active first
 env -u MYSQL_PWD python3 -m tidb_cutover.traffic_workload --config config.traffic.ini --init
 ```
 
-第一条命令把探针端点设为源端，覆盖上次演练保留的端点状态。`--init` 仅在首次建表时使用，后续启动可省略。`env -u MYSQL_PWD` 让探针按配置读取两端各自的密码。
+### 已有表时启动
+
+确认状态为 `first` 后启动一个探针进程。首次初始化后已在运行时跳过。`env -u MYSQL_PWD` 避免继承环境中的密码。
+
+```bash
+env -u MYSQL_PWD python3 -m tidb_cutover.traffic_workload --config config.traffic.ini
+```
 
 `workers = 20` 启动 20 个并发 worker，每个 worker 复用一条 MySQL 长连接，完成一次写入和读回后等待 200 毫秒。已有配置可以在启动命令末尾加 `--workers 20 --interval 200ms` 覆盖。每次写入自动提交，连接在两轮之间保持打开。
 
@@ -84,7 +109,15 @@ python3 -m tidb_cutover cutover --config config.cutover.ini --execute
 
 终端 B 按编号显示居中步骤标题，确认提示和结果在对应标题下方。续跑时先显示已完成步数和最近一步。会话清理在终端预览前 5 条连接。超过 5 条时，复制日志里的 `less -S` 命令，在另一个终端查看本批次、本轮的完整 TSV 清单。
 
-终端 A 会立即打印 `[模拟 TGW 摘流] first -> paused`。在途 SQL 结束后，后续周期应显示 `active=paused`、本周期写入和查询均为 `0`，同时本周期重试大于 `0`。确认「源端立即清理会话」后，在终端 B 核对每个 TiDB 节点的终止数和用时。接着记录源端停写时间，确认正向追平并暂停，再按开跑时的原目标端 TSO 创建反向任务。CDC 位点在终端显示为 UTC+08:00 的具体时间。
+终端 A 应打印 `[模拟 TGW 摘流] first -> paused`。在途 SQL 结束后，完整暂停周期应显示 `active=paused`、本周期写入和查询均为 `0`，同时本周期重试大于 `0`。确认「源端立即清理会话」后，在终端 B 核对每个 TiDB 节点的终止数和用时。若切换快于探针统计周期，用端点切换日志核对经过的状态。
+
+| 终端 B 的位置 | 需要记录和对照的值 |
+| --- | --- |
+| 01 之前、08 创建反向链路 | 「启动时目标端时间」与「反向 CDC 起点时间」后面的原始 TSO 应完全相同。 |
+| 05 源端停写、06 正向追平 | 每条正向 CDC 的「要求覆盖时间」对应 `source_stop_ts`，已同步和推进位点都应达到它。 |
+| 09 目标端放流、11 放流后检查 | 每条反向任务的「要求覆盖时间」对应 `reverse_ready_ts`。此值在放流前另行取得。 |
+
+位点按 UTC+08:00 显示，括号内是原始整数。需要复核时使用[原批次 TSO 核对命令](cutover.md)，不要根据日期反推精确起点。
 
 **反向任务确认 `normal` 后可以放流，探针会自动切到 `second`。** 放流后才回收原源端写权限并核对反向追平。摘流至回收完成之间，演练环境须阻断其他业务直连原源端写入，并在反向回放期间保持表结构稳定。如果切换在放流前中断，保持探针当前状态，按本手册末尾的中断处理步骤操作。
 
@@ -165,4 +198,9 @@ python3 -m tidb_cutover.traffic_workload status --config config.traffic.ini
 env -u MYSQL_PWD python3 -m tidb_cutover.traffic_workload --config config.traffic.ini
 ```
 
-使用 Linux ZIP 时，进入解压后的 `tidb-cutover-test/` 目录运行本文命令。
+## 再次演练前
+
+1. 对照原执行批次及探针状态，确认上一次切换如何结束。停止探针不会清除状态，`initial = first` 也不会覆盖已有端点。
+2. 已完成切换且继续由目标端承载业务时，保持 `second`。不要为了通过检查而启动另一轮切换。若要恢复原方向，按原批次评估 R2 及清理范围。
+3. R1 后核实保留的反向任务和目标端授权。R2 后核实目标端授权、正向任务的新同步起点和数据基线。两种回退完成后都需独立验证源端业务。
+4. 确认源端为唯一业务写入端、目标允许正向同步、正向任务正常、反向 ID 无冲突、探针为 `first` 后，再从第 3 节重新检查。若环境尚未恢复，不要改输出目录绕过旧批次。

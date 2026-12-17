@@ -2,17 +2,31 @@
 
 面向已有 TiCDC 链路的 TiDB 迁移工具，支持数据一致性校验、切换前检查、正反向 CDC 编排和回退演练。
 
-**当前切换流程供隔离环境演练。** TGW 调权与权重查询为模拟，业务成功率需单独验证。`cutover --execute` 会实际终止会话、修改账号权限和操作 TiCDC。R2 会移除本批次的反向任务并删除原源端的 `tidb_cdc` 库。
+**[v0.2.1 正式版](https://github.com/Ashbur233/tidb-cutover-kit/releases/tag/v0.2.1)** 已完成隔离环境切换演练。终端和报告同时展示可读时间与原始 TSO，方便核对反向 CDC 起点。命令、配置格式、批次格式和切换顺序与 v0.2.0 一致。
+
+**生产使用边界**　TGW 调权和查询为模拟，脚本无法确认实际流量。切换、续跑和回退带 `--execute` 时会真实终止 SQL 会话、修改账号权限和操作 TiCDC。R2 还会移除本批次反向任务并删除原源端的 `tidb_cdc` 库。客户现场先看[交付检查与操作边界](docs/cutover.md)，勿直接用自动模式切生产流量。
 
 ## 快速开始
 
-在 Linux 中控机上使用 Python 3.6 或更新版本和 `mysql` 客户端。从仓库根目录运行命令，配置中的相对路径以当前工作目录为基准。数据一致性校验还需要 `sync_diff_inspector`。
+在 Linux 中控机上准备 Python 3.6 或更新版本和 `mysql` 客户端。Python 部分仅依赖标准库。模式 1 另需 `sync_diff_inspector`。从 Release 下载 Linux ZIP，在全新目录解压。使用 Git 源码时直接进入仓库根目录，从版本检查开始。
+
+```bash
+umask 077
+unzip tidb-cutover-kit-v0.2.1-linux.zip
+cd tidb-cutover-test
+python3 -m tidb_cutover --version
+mysql --version
+```
+
+确认显示 `TiDB Cutover Kit 0.2.1`。后续命令在同一工作目录执行。`[run]` 的相对路径基于工作目录，探针状态文件相对路径基于各自配置文件所在目录。使用 UTF-8 终端。
 
 已有正向 CDC 时，先复制预检查与切换的配置模板：
 
 ```bash
-cp configs/config.precheck-cutover.example.ini config.cutover.ini
+umask 077
+[ -f config.cutover.ini ] || cp configs/config.precheck-cutover.example.ini config.cutover.ini
 chmod 600 config.cutover.ini
+vi config.cutover.ini
 ```
 
 填写两端的 TiDB 连接和 `[cdc] api_url`。运行 `cutover-check` 前，还需填写反向 TiCDC API 地址和控制账号、CDC 写入账号的保护名单。
@@ -22,7 +36,13 @@ python3 -m tidb_cutover precheck --config config.cutover.ini
 python3 -m tidb_cutover cutover-check --config config.cutover.ini
 ```
 
-这两条命令查询 TiDB 和 TiCDC 并生成本地报告。模式二和模式三可以独立运行，数据一致性历史由模式一单独记录。
+两条命令仅查询集群并写本地报告。先核对 `PRECHECK_PASS` 和 `CHECKED`。两项检查可以独立执行，切换也不会自动执行模式 1 或模式 2。首次联动探针请按[三终端演练手册](docs/mode2-mode3-test.md)先初始化端点。
+
+### 升级与交接
+
+- 从 v0.2.0 升级无需迁移批次或改库。保留旧目录、私有配置、锁、探针状态和所有执行批次。正在处理的批次建议在原目录用原版本完成恢复。
+- 新目录使用前核对配置解析后的实际路径。不要通过更换输出目录、清空状态或重置探针绕过上一批次检查。Linux 包仅含程序、模板和操作文档，测试用例随 Git 源码提供。
+- 交接记录应包含版本、执行批次、两端角色、任务对应关系、关键 TSO、停写时长、验收结论及回退负责人。含授权、会话和业务信息的文件留在受控目录，不随发布包分发。
 
 ## 操作指南
 
